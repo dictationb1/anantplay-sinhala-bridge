@@ -35,7 +35,7 @@
 import {
   BROWSER_UA, SOURCE_TIMEOUT_MS, SUBDL_UA,
   openSubsSearch, stremioOsSearch, subdlSearch, robotsDisallowsAll,
-  fetchPinnedPage, readPageText,
+  fetchPinnedPage, readPageText, normalizeSubdlLang,
 } from './lib.js';
 import { LANGUAGES, langOf } from './languages.js';
 import { recordEvent } from './ring.js';
@@ -55,6 +55,39 @@ function timeoutSignal(ms) {
  *  search endpoint. Absent in normal traffic: zero behaviour change. */
 function noteSink(env, host, status) {
   try { if (env && typeof env.__diagSink === 'function') env.__diagSink(host, status); } catch (e) { /* diag only */ }
+}
+
+// ── v5.1: the isolate-scoped 10-minute per-source circuit breaker ───────────
+// LIVE-PROVEN (Phase 1): baiscope.lk answers 403 Cloudflare "Just a moment…"
+// challenges in 0.05 s, subz.lk serves a JS-reload bot shell, piratelk can take
+// 3.15 s. A timeout / 5xx / bot-challenge trip keeps that source SILENT for
+// 10 minutes (zero subrequests, zero added latency) instead of burning the
+// 50-subrequest budget on every listing.
+const BREAKER_MS = 10 * 60 * 1000;
+const sourceBreakers = new Map(); // id → until-ts
+
+/** Trip this source's breaker (called on timeout / 5xx / challenge answers). */
+function tripSourceBreaker(id, ms) {
+  sourceBreakers.set(String(id), Date.now() + (ms || BREAKER_MS));
+}
+/** ms remaining on a source's cooldown (0 = clear). */
+function sourceBreakerRemaining(id) {
+  const until = Number(sourceBreakers.get(String(id)) || 0);
+  return Math.max(0, until - Date.now());
+}
+/** The breaker states for /api/diag (cooldown seconds per source id). */
+function sourceBreakerState() {
+  const out = {};
+  for (const [id, until] of sourceBreakers) {
+    const rem = Math.max(0, until - Date.now());
+    if (rem > 0) out[id] = Math.ceil(rem / 1000);
+  }
+  return out;
+}
+/** A bot-wall / challenge signature (baiscope's "Just a moment…" page). */
+function looksLikeChallenge(html) {
+  const s = String(html || '').slice(0, 4000);
+  return /just a moment|cf-challenge|challenge-platform|_cf_chl|enable javascript/i.test(s);
 }
 
 /** Test/lab-only base overrides (the documented loopback pattern every other
@@ -88,40 +121,68 @@ export function pirateLkAllowedUrl(raw) {
   } catch (e) { return false; }
 }
 
+/** v5.1: safe Title+Year fallback match — the post slug/title must contain
+ * EVERY word of the searched title (order-free) and, when we know the year,
+ * the year too. Strictly rejecting wrong movies (a partial word overlap never
+ * matches; the tt… check in each adapter stays the primary gate). */
+export function titleYearMatch(postTitle, searchedTitle, year) {
+  const words = (s) => String(s || '').toLowerCase().replace(/[._%]+/g, ' ')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ').split(/[\s-]+/)
+    .filter((w) => w.length > 2 && !/^\d{4}$/.test(w));
+  const want = words(searchedTitle);
+  if (!want.length) return false;
+  const have = words(postTitle);
+  for (const w of want) if (!have.includes(w)) return false;
+  if (year && /^\d{4}$/.test(String(year))) {
+    if (!String(postTitle || '').includes(String(year))) return false;
+  }
+  return true;
+}
+
 /** Search piratelk's WP REST API (bypasses its Cloudflare search wall). */
-export async function pirateLkSourceSearch(imdb, season, episode, title, env) {
+export async function pirateLkSourceSearch(imdb, season, episode, title, env, year) {
+  if (sourceBreakerRemaining('piratelk') > 0) return [];
   const base = siteBaseOf(env, 'PIRATELK_BASE', 'https://piratelk.com');
   const q = searchableTitle(title) || String(imdb || '').replace(/^tt/, '');
   if (!q) return [];
   if (await robotsDisallowsAll(base)) return [];
-  // v5.1: every redirect hop re-validated (same-host https) + 5 MB capped read
-  const res = await fetchPinnedPage(base + '/wp-json/wp/v2/posts?search=' + encodeURIComponent(q) + '&per_page=10',
-    { 'User-Agent': BROWSER_UA, Accept: 'application/json' }, SOURCE_TIMEOUT_MS);
-  noteSink(env, 'piratelk.com', res.status);
-  if (res.status !== 200) return [];
-  let posts;
-  try { posts = JSON.parse(await readPageText(res)); } catch (e) { return []; }
-  if (!Array.isArray(posts)) return [];
-  const out = [];
-  for (const p of posts) {
-    const html = String((p && p.content && p.content.rendered) || '');
-    const ids = html.match(/tt\d{7,9}/g) || [];
-    const dl = (html.match(/href="([^"]*\/download\/[^"]*)"/) || [])[1] || '';
-    if (!dl) continue;
-    const dlUrl = dl.replace(/&amp;/g, '&');
-    if (!pirateLkAllowedUrl(dlUrl)) continue;
-    if (imdb && ids.length && ids.indexOf(imdb) < 0) continue; // wrong movie safety
-    const slug = String((p && p.slug) || '');
-    const name = String((p && p.title && p.title.rendered) || slug)
-      .replace(/&#8211;|&#8212;/g, '-').replace(/<[^>]+>/g, '')
-      .replace(/\s*සිංහල.*$/, '').replace(/\s+/g, ' ').trim();
-    out.push({
-      provider: 'piratelk', id: 'piratelk:' + (slug || dlUrl), url: dlUrl, lang: 'sin',
-      release: name || 'PirateLK Sinhala', fileName: (name || 'PirateLK') + '.srt',
-      ai: false, downloads: 0, hearingImpaired: false, tier: 0,
-    });
+  try {
+    // v5.1: every redirect hop re-validated (same-host https) + 5 MB capped read
+    const res = await fetchPinnedPage(base + '/wp-json/wp/v2/posts?search=' + encodeURIComponent(q) + '&per_page=10',
+      { 'User-Agent': BROWSER_UA, Accept: 'application/json' }, SOURCE_TIMEOUT_MS);
+    noteSink(env, 'piratelk.com', res.status);
+    if (res.status >= 500 || res.status === 403) { tripSourceBreaker('piratelk'); return []; }
+    if (res.status !== 200) return [];
+    let posts;
+    try { posts = JSON.parse(await readPageText(res)); } catch (e) { return []; }
+    if (!Array.isArray(posts)) return [];
+    const out = [];
+    for (const p of posts) {
+      const html = String((p && p.content && p.content.rendered) || '');
+      const ids = html.match(/tt\d{7,9}/g) || [];
+      const dl = (html.match(/href="([^"]*\/download\/[^"]*)"/) || [])[1] || '';
+      if (!dl) continue;
+      const dlUrl = dl.replace(/&amp;/g, '&');
+      if (!pirateLkAllowedUrl(dlUrl)) continue;
+      if (imdb && ids.length && ids.indexOf(imdb) < 0) continue; // wrong movie safety
+      // v5.1 Title+Year fallback: WP posts that never print tt… still match when
+      // the whole searched title + the year appear in the post title
+      if (imdb && !ids.length && !titleYearMatch(p && p.title && p.title.rendered, title, year)) continue;
+      const slug = String((p && p.slug) || '');
+      const name = String((p && p.title && p.title.rendered) || slug)
+        .replace(/&#8211;|&#8212;/g, '-').replace(/<[^>]+>/g, '')
+        .replace(/\s*සිංහල.*$/, '').replace(/\s+/g, ' ').trim();
+      out.push({
+        provider: 'piratelk', id: 'piratelk:' + (slug || dlUrl), url: dlUrl, lang: 'sin',
+        release: name || 'PirateLK Sinhala', fileName: (name || 'PirateLK') + '.srt',
+        ai: false, downloads: 0, hearingImpaired: false, tier: 0,
+      });
+    }
+    return out;
+  } catch (e) {
+    tripSourceBreaker('piratelk'); // timeout / network failure → 10-min cooldown
+    return [];
   }
-  return out;
 }
 
 // ── zoom.lk — /sub-download/<id> interstitial zips (robots: /dlm_uploads only) ─
@@ -134,46 +195,58 @@ export function zoomLkAllowedUrl(raw) {
   } catch (e) { return false; }
 }
 
-const ZOOM_MAX_POSTS = 3;
+const ZOOM_MAX_POSTS = 2; // v5.1: 3 → 2 post pages — the cold-cache subrequest budget
 const TOKEN_RE_WORDS = (s) =>
   String(s || '').toLowerCase().replace(/[._%]+/g, ' ').replace(/[^\p{L}\p{N}\s-]/gu, ' ')
     .split(/[\s-]+/).filter((t) => t.length > 2 && !/^\d{4}$/.test(t));
 
-/** `?s=` HTML search → ≤3 post pages → /sub-download/<id>. */
-export async function zoomLkSourceSearch(imdb, season, episode, title, env) {
+/** `?s=` HTML search → ≤2 post pages → /sub-download/<id>. */
+export async function zoomLkSourceSearch(imdb, season, episode, title, env, year) {
+  if (sourceBreakerRemaining('zoomlk') > 0) return [];
   const base = siteBaseOf(env, 'ZOOMLK_BASE', 'https://zoom.lk');
   const q = searchableTitle(title) || String(imdb || '').replace(/^tt/, '');
   if (!q) return [];
   if (await robotsDisallowsAll(base)) return [];
-  // v5.1: pinned same-host redirect validation + capped page reads
-  const res = await fetchPinnedPage(base + '/?s=' + encodeURIComponent(q),
-    { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' }, SOURCE_TIMEOUT_MS);
-  noteSink(env, 'zoom.lk', res.status);
-  if (res.status !== 200) return [];
-  const html = await readPageText(res);
-  const postLinks = [...new Set(html.match(/https:\/\/zoom\.lk\/[a-z0-9%.-]{8,}\/g/g) || [])]
-    .filter((u) => /sinhala|subtitle|sub\b/i.test(decodeURIComponent(u))).slice(0, ZOOM_MAX_POSTS);
-  const want = new Set(TOKEN_RE_WORDS(q));
-  const out = [];
-  for (const u of postLinks) {
-    const pr = await fetchPinnedPage(u, { 'User-Agent': BROWSER_UA }, SOURCE_TIMEOUT_MS).catch(() => null);
-    if (!pr || pr.status !== 200) continue;
-    const page = await readPageText(pr).catch(() => '');
-    const id = (page.match(/href=['"]https:\/\/zoom\.lk\/sub-download\/(\d+)['"]/) || [])[1];
-    if (!id) continue;
-    let postTitle = '';
-    try {
-      postTitle = decodeURIComponent(u).split('/').filter(Boolean).pop().replace(/-sinhala-subtitle.*/, '').replace(/-/g, ' ');
-    } catch (e) { postTitle = u; }
-    if (want.size && !TOKEN_RE_WORDS(postTitle).some((t) => want.has(t))) continue; // never surface another movie
-    out.push({
-      provider: 'zoomlk', id: 'zoomlk:' + id, url: 'https://zoom.lk/sub-download/' + id, lang: 'sin',
-      release: postTitle || 'Zoom Sinhala', fileName: (postTitle || 'Zoom') + '.srt',
-      ai: false, downloads: 0, hearingImpaired: false, tier: 0,
-    });
-    if (out.length >= ZOOM_MAX_POSTS) break;
+  try {
+    // v5.1: pinned same-host redirect validation + capped page reads
+    const res = await fetchPinnedPage(base + '/?s=' + encodeURIComponent(q),
+      { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' }, SOURCE_TIMEOUT_MS);
+    noteSink(env, 'zoom.lk', res.status);
+    if (res.status >= 500 || res.status === 403) { tripSourceBreaker('zoomlk'); return []; }
+    if (res.status !== 200) return [];
+    const html = await readPageText(res);
+    if (looksLikeChallenge(html)) { tripSourceBreaker('zoomlk'); return []; }
+    const postLinks = [...new Set(html.match(/https:\/\/zoom\.lk\/[a-z0-9%.-]{8,}\/g/g) || [])]
+      .filter((u) => /sinhala|subtitle|sub\b/i.test(decodeURIComponent(u))).slice(0, ZOOM_MAX_POSTS);
+    const want = new Set(TOKEN_RE_WORDS(q));
+    const out = [];
+    for (const u of postLinks) {
+      const pr = await fetchPinnedPage(u, { 'User-Agent': BROWSER_UA }, SOURCE_TIMEOUT_MS).catch(() => null);
+      if (!pr || pr.status !== 200) continue;
+      const page = await readPageText(pr).catch(() => '');
+      const id = (page.match(/href=['"]https:\/\/zoom\.lk\/sub-download\/(\d+)['"]/) || [])[1];
+      if (!id) continue;
+      let postTitle = '';
+      try {
+        postTitle = decodeURIComponent(u).split('/').filter(Boolean).pop().replace(/-sinhala-subtitle.*/, '').replace(/-/g, ' ');
+      } catch (e) { postTitle = u; }
+      if (want.size && !TOKEN_RE_WORDS(postTitle).some((t) => want.has(t))) continue; // never surface another movie
+      // v5.1 Title+Year fallback: a post page that prints no tt… still matches
+      // when the post title carries the whole searched title + the year
+      const ids = page.match(/tt\d{7,9}/g) || [];
+      if (imdb && !ids.length && !titleYearMatch(postTitle, title, year)) continue;
+      out.push({
+        provider: 'zoomlk', id: 'zoomlk:' + id, url: 'https://zoom.lk/sub-download/' + id, lang: 'sin',
+        release: postTitle || 'Zoom Sinhala', fileName: (postTitle || 'Zoom') + '.srt',
+        ai: false, downloads: 0, hearingImpaired: false, tier: 0,
+      });
+      if (out.length >= ZOOM_MAX_POSTS) break;
+    }
+    return out;
+  } catch (e) {
+    tripSourceBreaker('zoomlk');
+    return [];
   }
-  return out;
 }
 
 // ── baiscope.lk + subz.lk — best-effort WordPress adapters (degrade to []) ────
@@ -193,46 +266,57 @@ function wpAllowedUrl(host, raw) {
 }
 
 /** Generic WordPress `?s=` search → ≤2 post pages → download links + tt check. */
-async function wpSiteSourceSearch(env, site, imdb, season, episode, title) {
+async function wpSiteSourceSearch(env, site, imdb, season, episode, title, year) {
+  if (sourceBreakerRemaining(site.provider) > 0) return [];
   const base = siteBaseOf(env, site.baseVar, 'https://' + site.host);
   const q = searchableTitle(title);
   if (!q) return [];
   if (await robotsDisallowsAll(base)) return [];
-  // v5.1: pinned same-host redirect validation + capped page reads
-  const res = await fetchPinnedPage(base + '/?s=' + encodeURIComponent(q),
-    { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' }, SOURCE_TIMEOUT_MS);
-  noteSink(env, site.host, res.status);
-  if (res.status !== 200) return [];
-  const html = await readPageText(res);
-  const postLinks = [...new Set(html.match(new RegExp('https://' + site.host.replace(/\./g, '\\.') + '/[a-z0-9%_-]{6,}/', 'g')) || [])].slice(0, 2);
-  const out = [];
-  for (const u of postLinks) {
-    const pr = await fetchPinnedPage(u, { 'User-Agent': BROWSER_UA }, SOURCE_TIMEOUT_MS).catch(() => null);
-    if (!pr || pr.status !== 200) continue;
-    const page = await readPageText(pr).catch(() => '');
-    const ids = page.match(/tt\d{7,9}/g) || [];
-    if (imdb && ids.length && ids.indexOf(imdb) < 0) continue; // wrong movie safety
-    const link = (page.match(new RegExp('href="([^"]+(?:\\.srt|\\.zip|/download/)[^"]*)"', 'i')) || [])[1] || '';
-    if (!link) continue;
-    const dlUrl = link.replace(/&amp;/g, '&');
-    if (!wpAllowedUrl(site.host, dlUrl)) continue;
-    let postTitle = '';
-    try { postTitle = decodeURIComponent(u).split('/').filter(Boolean).pop().replace(/-/g, ' ').slice(0, 60); } catch (e) { postTitle = ''; }
-    out.push({
-      provider: site.provider, id: site.provider + ':' + dlUrl.slice(-48), url: dlUrl, lang: 'sin',
-      release: postTitle || site.provider, fileName: (postTitle || site.provider) + '.srt',
-      ai: false, downloads: 0, hearingImpaired: false, tier: 0,
-    });
-    if (out.length >= 2) break;
+  try {
+    // v5.1: pinned same-host redirect validation + capped page reads
+    const res = await fetchPinnedPage(base + '/?s=' + encodeURIComponent(q),
+      { 'User-Agent': BROWSER_UA, 'Accept-Language': 'en-US,en;q=0.9' }, SOURCE_TIMEOUT_MS);
+    noteSink(env, site.host, res.status);
+    if (res.status >= 500 || res.status === 403) { tripSourceBreaker(site.provider); return []; }
+    if (res.status !== 200) return [];
+    const html = await readPageText(res);
+    if (looksLikeChallenge(html)) { tripSourceBreaker(site.provider); return []; }
+    const postLinks = [...new Set(html.match(new RegExp('https://' + site.host.replace(/\./g, '\\.') + '/[a-z0-9%_-]{6,}/', 'g')) || [])].slice(0, 2);
+    const out = [];
+    for (const u of postLinks) {
+      const pr = await fetchPinnedPage(u, { 'User-Agent': BROWSER_UA }, SOURCE_TIMEOUT_MS).catch(() => null);
+      if (!pr || pr.status !== 200) continue;
+      const page = await readPageText(pr).catch(() => '');
+      const ids = page.match(/tt\d{7,9}/g) || [];
+      if (imdb && ids.length && ids.indexOf(imdb) < 0) continue; // wrong movie safety
+      // v5.1 Title+Year fallback: a post that never prints tt… still matches
+      // when its URL slug carries the whole searched title + the year
+      let postTitle = '';
+      try { postTitle = decodeURIComponent(u).split('/').filter(Boolean).pop().replace(/-/g, ' ').slice(0, 60); } catch (e) { postTitle = ''; }
+      if (imdb && !ids.length && !titleYearMatch(postTitle, title, year)) continue;
+      const link = (page.match(new RegExp('href="([^"]+(?:\\.srt|\\.zip|/download/)[^"]*)"', 'i')) || [])[1] || '';
+      if (!link) continue;
+      const dlUrl = link.replace(/&amp;/g, '&');
+      if (!wpAllowedUrl(site.host, dlUrl)) continue;
+      out.push({
+        provider: site.provider, id: site.provider + ':' + dlUrl.slice(-48), url: dlUrl, lang: 'sin',
+        release: postTitle || site.provider, fileName: (postTitle || site.provider) + '.srt',
+        ai: false, downloads: 0, hearingImpaired: false, tier: 0,
+      });
+      if (out.length >= 2) break;
+    }
+    return out;
+  } catch (e) {
+    tripSourceBreaker(site.provider);
+    return [];
   }
-  return out;
 }
 
-export async function baiscopeSourceSearch(env, imdb, season, episode, title) {
-  return wpSiteSourceSearch(env, WP_SITES[0], imdb, season, episode, title);
+export async function baiscopeSourceSearch(env, imdb, season, episode, title, year) {
+  return wpSiteSourceSearch(env, WP_SITES[0], imdb, season, episode, title, year);
 }
-export async function subzLkSourceSearch(env, imdb, season, episode, title) {
-  return wpSiteSourceSearch(env, WP_SITES[1], imdb, season, episode, title);
+export async function subzLkSourceSearch(env, imdb, season, episode, title, year) {
+  return wpSiteSourceSearch(env, WP_SITES[1], imdb, season, episode, title, year);
 }
 
 // ── TheSubtitleDB — no key; ai_transcribed (Whisper) files ranked last ───────
@@ -378,9 +462,13 @@ function subdlCodesFor(osCodes) {
 /**
  * Search EVERY human source for `wantOsCodes` (['sin','tam','eng'] for the
  * AnantPlay listing; the pivot order for a translation source).
- * q: { type, imdb, season, episode, title, wantOsCodes,
- *      subdlKey, subsourceKey, fresh }  → { byLang: {sin:[],tam:[],eng:[]}, failed: [] }
+ * q: { type, imdb, season, episode, title, year, wantOsCodes,
+ *      subdlKey, subsourceKey, fresh, fastOnly }  → { byLang: {sin:[],tam:[],eng:[]}, failed: [] }
  * Never throws: a dead source lands in `failed` and everything else still runs.
+ * v5.1 `fastOnly`: the PIVOT path probes ONLY the fast global APIs
+ * (TheSubtitleDB + the Stremio addon — 2 subrequests), never the 4 Lankan WP
+ * sites and never key-gated SubDL/Subsource: the 50-subrequest budget is the
+ * hard wall the v5.0 "no-source" lie died on (Phase 1).
  */
 export async function searchHumanSubs(env, q) {
   const type = q && q.type === 'series' ? 'series' : 'movie';
@@ -388,7 +476,9 @@ export async function searchHumanSubs(env, q) {
   const season = type === 'series' ? Math.max(0, Number(q && q.season) || 0) : 0;
   const episode = type === 'series' ? Math.max(0, Number(q && q.episode) || 0) : 0;
   const title = String((q && q.title) || '').slice(0, 120);
+  const year = String((q && q.year) || '').slice(0, 4);
   const want = (Array.isArray(q && q.wantOsCodes) ? q.wantOsCodes : ['sin', 'tam', 'eng']).map(String);
+  const fastOnly = !!(q && q.fastOnly);
   const subdlKey = String((env && env.SUBDL_API_KEY) || (q && q.subdlKey) || '').trim();
   const subsourceKey = String((env && env.SUBSOURCE_API_KEY) || (q && q.subsourceKey) || '').trim();
   const byLang = {};
@@ -397,38 +487,57 @@ export async function searchHumanSubs(env, q) {
   const failed = [];
 
   const legs = [];
-  // Lankan WP sites: Sinhala only, and only with a searchable title
-  if (want.indexOf('sin') >= 0 && title) {
-    legs.push(['piratelk', () => pirateLkSourceSearch(imdb, season, episode, title, env)]);
-    legs.push(['zoomlk', () => zoomLkSourceSearch(imdb, season, episode, title, env)]);
-    legs.push(['baiscope', () => baiscopeSourceSearch(env, imdb, season, episode, title)]);
-    legs.push(['subz', () => subzLkSourceSearch(env, imdb, season, episode, title)]);
+  // Lankan WP sites: Sinhala only, only with a searchable title, never in the
+  // fast pivot path, and each one behind its 10-minute circuit breaker
+  if (!fastOnly && want.indexOf('sin') >= 0 && title) {
+    const lankan = [
+      ['piratelk', () => pirateLkSourceSearch(imdb, season, episode, title, env, year)],
+      ['zoomlk', () => zoomLkSourceSearch(imdb, season, episode, title, env, year)],
+      ['baiscope', () => baiscopeSourceSearch(env, imdb, season, episode, title, year)],
+      ['subz', () => subzLkSourceSearch(env, imdb, season, episode, title, year)],
+    ];
+    for (const [id, fn] of lankan) {
+      if (sourceBreakerRemaining(id) > 0) {
+        recordEvent('source', id, 'cooldown', null, 0, 'circuit breaker: 10-min cooldown active');
+        continue; // zero subrequests while the breaker is open
+      }
+      legs.push([id, fn]);
+    }
   }
-  // OpenSubtitles legacy REST: one call for every wanted code
-  legs.push(['opensubtitles', () => openSubsSearch(imdb, season, episode, null, want, env, SOURCE_TIMEOUT_MS)]);
-  // OpenSubtitles through the Stremio addon: one call, filtered by the lib
-  legs.push(['stremio', () => stremioOsSearch(type, imdb, season, episode, want, env, SOURCE_TIMEOUT_MS)]);
+  // OpenSubtitles legacy REST: v5.1 LIVE-PROVEN — the comma form is HTTP 400,
+  // so openSubsSearch fires ONE request per wanted code (SubOs.java parity)
+  if (!fastOnly) {
+    legs.push(['opensubtitles', () => openSubsSearch(imdb, season, episode, null, want, env, SOURCE_TIMEOUT_MS)]);
+    // OpenSubtitles through the Stremio addon: one call, normalized by the lib
+    legs.push(['stremio', () => stremioOsSearch(type, imdb, season, episode, want, env, SOURCE_TIMEOUT_MS)]);
+  } else {
+    // the fast pivot path still gets the Stremio addon (1 subrequest, no key)
+    legs.push(['stremio', () => stremioOsSearch(type, imdb, season, episode, want, env, SOURCE_TIMEOUT_MS)]);
+  }
   // TheSubtitleDB: one call per language
   for (const os of want) {
     legs.push(['thesubtitledb', () => theSubtitleDbSearch(env, imdb, season, episode, os)]);
   }
   // SubDL / Subsource: the viewer's own key, one call per language
-  if (subdlKey) {
+  if (!fastOnly && subdlKey) {
     const codes = subdlCodesFor(want);
+    const osOf = {};
+    want.forEach((os, i) => { if (codes[i]) osOf[codes[i]] = os; });
     legs.push(['subdl', async () => {
       const all = [];
       for (const code of codes) {
-        // subdl rows carry 2-letter codes (si/ta/en) — normalize to the osCode key
         const rows = await subdlSearch(imdb, season, episode, null, subdlKey, [code], SOURCE_TIMEOUT_MS);
         for (const r of rows) {
-          const l = Object.values(LANGUAGES).find((x) => x.code === String(r.lang).split('-')[0]);
-          all.push({ ...r, lang: l ? l.osCode : 'sin', tier: 1, ai: false });
+          // v5.1: SubDL answers with full names ("english") or 2-letter codes —
+          // normalized against the code we ASKED for. NEVER a 'sin' default.
+          const os = normalizeSubdlLang(r.lang, osOf[code]);
+          all.push({ ...r, lang: os, tier: 1, ai: false });
         }
       }
       return all;
     }]);
   }
-  if (subsourceKey) {
+  if (!fastOnly && subsourceKey) {
     for (const os of want) {
       legs.push(['subsource', () => subsourceSearch(env, imdb, season, episode, os, subsourceKey)]);
     }
@@ -496,8 +605,11 @@ export async function searchHumanSubsCached(env, q, kvGet, kvPut) {
   // the cache key MUST include the wanted language list: the AnantPlay listing
   // (sin,tam,eng), the target-language search and each pivot candidate are
   // DIFFERENT searches over the same title and must never shadow each other.
+  // v5.1: fastOnly searches get their own suffix — a fast (tsdb+stremio) pivot
+  // probe must never shadow a later full-fleet search for the same language.
   const langs = (Array.isArray(q && q.wantOsCodes) ? q.wantOsCodes : ['sin']).slice().sort().join(',');
-  const key = 'hum:' + type + ':' + q.imdb + ':' + (Number(q.season) || 0) + ':' + (Number(q.episode) || 0) + ':' + langs;
+  const key = 'hum:' + type + ':' + q.imdb + ':' + (Number(q.season) || 0) + ':' + (Number(q.episode) || 0) + ':' + langs
+    + ((q && q.fastOnly) ? ':fast' : '');
   const get = kvGet || ((k) => kvGetLocal(env, k));
   const put = kvPut || (async (k, v) => {
     if (env && env.SUBS_KV) { await env.SUBS_KV.put(k, v, { expirationTtl: HUM_TTL_S }); return; }
@@ -516,3 +628,6 @@ export async function searchHumanSubsCached(env, q, kvGet, kvPut) {
   try { await put(key, JSON.stringify(fresh)); } catch (e) { /* cache is best-effort */ }
   return fresh;
 }
+
+export { sourceBreakerState, sourceBreakerRemaining, tripSourceBreaker };
+

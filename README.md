@@ -1,4 +1,4 @@
-# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.0.0 (ONE URL · update-proof · official-AnantPlay native)
+# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.1.0 (ONE URL · update-proof · official-AnantPlay native)
 
 **One URL. Every device. Official AnantPlay unmodified.**
 
@@ -131,7 +131,7 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 | `lab/verify_worker_v4_e2e.mjs` · `verify_worker_v41_e2e.mjs` · `verify_worker_e2e.mjs` | the v4 / v4.1 / v3 live labs (27 / 35 / 30 assertions) |
 | `pr-patch/` | two `git apply --check`-verified patches against AnantPlay **v2.27.1** HEAD |
 | `tests/` | worker 60 · pipeline 61 · providers 38 · security 57 · v41 16 · v50 26 · **diag 19 · ui 14** · fixtures 18 = **309 checks** + 32 python (local server incl. /api/diag) + 5 python (CI workflow) |
-| `docs/` | `RELEASE_REPORT_v5.0.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
+| `docs/` | `RELEASE_REPORT_v5.1.md`, `RELEASE_REPORT_v5.0.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
 
 ## Security model (hardened baseline, re-verified)
 

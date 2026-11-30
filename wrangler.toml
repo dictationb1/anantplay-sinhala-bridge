@@ -41,11 +41,10 @@
 # ── WHISPER AUDIO-TO-SRT (the /api/transcribe studio) ─────────────────────────
 #   Provider 1 — Groq (real segment timestamps, free tier):
 #     npx wrangler secret put GROQ_API_KEY            # or send X-Groq-Key per request
-#   Provider 2 — Cloudflare Workers AI (zero external key, needs the [ai]
-#     binding): uncomment the [ai] block below. A local `wrangler dev` run never
-#     calls it (the labs mock Groq), so CI stays hermetic either way.
-#   [ai]
-#   binding = "AI"
+#   Provider 2 — Cloudflare Workers AI (zero external key): the [ai] binding is
+#     ENABLED below (v5.1). A local `wrangler dev` run proxies it remotely (needs
+#     wrangler login); the hermetic CI labs boot with a generated lab config
+#     that strips it (lab/lab-config.mjs) and mock every provider instead.
 #
 # ── KV (STRONGLY recommended — free forever) ──────────────────────────────────
 #   100,000 reads/day + 1,000 writes/day free. Without it jobs are per-isolate:
@@ -79,6 +78,18 @@ binding = "ASSETS"
 [[kv_namespaces]]
 binding = "SUBS_KV"
 id = "bced026adaee4ddaa641a033a2ddb552"
+
+# ── v5.1: the Cloudflare Workers AI binding (ENABLED) ─────────────────────────
+# Zero-external-key translation failover (10,000 neurons/day free) + the Whisper
+# audio-to-SRT fallback for /api/transcribe. With [ai] bound, runtime.aiBound is
+# true and `workers_ai` joins the chain automatically:
+#   pa → azure → google_v3 → google_gtx (keyless) → gemini → workers_ai.
+# NOTE for local dev: `wrangler dev` proxies this binding remotely (it needs
+# `wrangler login`); the hermetic CI labs boot with a generated lab config that
+# strips it (lab/lab-config.mjs) and mock every provider instead. Deploying with
+# `npx wrangler deploy` needs no extra setup.
+[ai]
+binding = "AI"
 
 # Optional: extra subtitle hosts /api/fetch-sub may download from (the built-in allowlist is
 # opensubtitles.org, opensubtitles.com, strem.io, subdl.com, subdl.org, piratelk.com,

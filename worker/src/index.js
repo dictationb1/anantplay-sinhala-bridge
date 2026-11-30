@@ -62,7 +62,7 @@ import {
   cinemetaResolve, cinemetaMeta, flattenLikeAnantPlay, parseTsMs, buildPairedCues,
   makeBatches, ensureSubtitleJob, resumeTranslationJob, getPaired, jobForToken,
   translateDirectSub, translateBatchRobust as pipelineTranslateBatchRobust,
-  getJob, kvGet, kvPut, deterministicToken, acquireLock,
+  getJob, kvGet, kvPut, deterministicToken, acquireLock, errorJobIsStale,
   parseStremioId, stremioSubtitleEntries, langJobIdOf,
   v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken,
 } from './pipeline.js';
@@ -76,7 +76,7 @@ import {
   segmentsToCues, wordsToCues, transcriptToCues,
   MAX_TRANSCRIBE_BYTES,
 } from './transcribe.js';
-import { isKnownLang } from './languages.js';
+import { isKnownLang, scriptReOf } from './languages.js';
 
 /** v3 API compat shim: the old tests call geminiTranslateBatch(env, key, model, items).
  *  v4 routes the same call through the provider with the key injected into env. */
@@ -239,11 +239,14 @@ async function listSubtitles(url, env, request, type, idSeg) {
     subsourceKey: String(request.headers.get('X-Subsource-Key') || ''),
     fresh: url.searchParams.get('fresh') === '1',
   });
-  // the auto-entry visibility: hidden ONLY when a job proved there is no source
+  // the auto-entry visibility: hidden ONLY while a job's no-source verdict is
+  // FRESH (v5.1: schemaVer ≥ 51 and younger than 15 min — anything else, incl.
+  // the poisoned pre-5.1 entries, is stale and the entry stays visible)
   const jobStates = {};
   for (const langCode of ['si', 'ta']) {
     const job = await getJob(env, langJobIdOf(type, imdb, season, episode, langCode)).catch(() => null);
-    jobStates[langCode] = job && job.status === 'error' && job.errorCode === 'no-source' ? 'no-source' : (job ? job.status : null);
+    const isFreshNoSource = job && job.status === 'error' && job.errorCode === 'no-source' && !errorJobIsStale(job);
+    jobStates[langCode] = isFreshNoSource ? 'no-source' : (job ? job.status : null);
   }
   const entries = stremioSubtitleEntries(url.origin, {
     type, imdb, season, episode, human: fleet.byLang, jobStates,
@@ -398,9 +401,12 @@ function srtResponse(request, text, job) {
   return new Response(text, { status: 200, headers: h });
 }
 
-/** v5: record a negative job (no-source / needs-key) so the lazy-start retries
- *  do not re-search the whole fleet on every poll, and the listing can hide
- *  the auto entry when there is provably nothing to translate. */
+/** v5: record a negative job (no-source / needs-key / download-failed) so the
+ *  lazy-start retries do not re-search the whole fleet on every poll, and the
+ *  listing can hide the auto entry when there is provably nothing to translate.
+ *  v5.1: every negative job is stamped schemaVer 51 and EXPIRES — a no-source
+ *  after 15 minutes, any other failure after 60 seconds (putJob's TTL logic) —
+ *  so a poisoned entry can never answer 404 forever. */
 async function negativeJob(env, jobId, lang, errorCode, error) {
   const { putJob } = await import('./pipeline.js');
   await putJob(env, {
@@ -572,42 +578,53 @@ async function handleRequest(request, env, ctx) {
         // ── the v5 job flow: done → 200 · translating → 202 (+Retry-After) ·
         //    none → LAZY START in ctx.waitUntil → instant 202. Official
         //    AnantPlay retries at +10 s/+25 s (35 s budget): the base-nmt .srt
-        //    lands ≤ 20–25 s. A permanently source-less job → 404 (drop it).
+        //    lands ≤ 20–25 s. v5.1: ?fresh=1 forces an immediate fresh retry,
+        //    and a stored error job NEVER lies — the real scrubbed job.error +
+        //    job.errorCode is returned (and logged to the diag ring) while it
+        //    is still fresh; stale entries (schemaVer < 51, or no-source older
+        //    than 15 min, or other failures older than 60 s) auto-retry.
         const jobId = langJobIdOf(jobTok.type, jobTok.imdb, jobTok.season, jobTok.episode, jobTok.lang);
+        const wantFresh = url.searchParams.get('fresh') === '1';
         let job = null;
         try { job = await getJob(env, jobId); } catch (e) { job = null; }
-        const stale = job && job.status === 'error' && job.errorCode !== 'no-source'
-          && Date.now() - (job.updatedAt || 0) > 60000;
-        if (job && job.status === 'done' && job.siToken) {
+        const stale = job && job.status === 'error' && errorJobIsStale(job);
+        if (job && job.status === 'done' && job.siToken && !wantFresh) {
           const done = await getSrt(env, job.siToken).catch(() => null);
           if (done !== null) return srtResponse(request, done, job);
           // the artifact vanished (KV eviction): fall through to a lazy restart
         }
-        if (job && job.status === 'translating') return pendingResponse(job);
-        if (job && job.status === 'error') {
-          if (!stale) {
-            if (job.errorCode === 'no-source') {
-              return new Response('no subtitle source found in any language for this title\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' } });
-            }
-            return json({ status: 'error', error: job.error || 'job failed', jobId }, 410, { 'Retry-After': '30' });
-          }
-          // stale non-final error → let the lazy start below try again
+        if (job && job.status === 'translating' && !wantFresh) return pendingResponse(job);
+        if (job && job.status === 'error' && !stale && !wantFresh) {
+          // v5.1 HONESTY: the exact scrubbed error + code, never a hardcoded
+          // string — AND the failure lands in the /api/diag event ring so Tab 4
+          // shows the real root cause immediately.
+          const code = String(job.errorCode || 'error');
+          const msg = scrubSecrets(String(job.error || code)).slice(0, 300);
+          recordEvent('job', jobId, 'error', code, 0, msg);
+          const status = code === 'no-source' ? 404 : (code === 'needs-key' ? 409 : 502);
+          return json({
+            ok: false, status: 'error', errorCode: code, jobId, lang: jobTok.lang,
+            error: msg,
+            hint: code === 'no-source'
+              ? 're-request with ?fresh=1 to re-probe every source (this verdict auto-expires after 15 min)'
+              : 'this error auto-retries after 60 s — or re-request with ?fresh=1',
+          }, status, { 'Retry-After': code === 'no-source' ? '900' : '30' });
         }
         // lazy start: kick the full pipeline (human fleet → pivot source →
         // translate) in the background and answer 202 immediately
         const started = ensureSubtitleJob(env, ctx, {
           type: jobTok.type, imdb: jobTok.imdb, season: jobTok.season, episode: jobTok.episode,
-          lang: jobTok.lang, fresh: false,
+          lang: jobTok.lang, fresh: wantFresh,
           subdlKey: request.headers.get('X-SubDL-Key') || '',
           subsourceKey: request.headers.get('X-Subsource-Key') || '',
           headers: request.headers,
         }).then((r) => {
           if (r && r.needsKey) return negativeJob(env, jobId, jobTok.lang, 'needs-key', r.needsKey);
-          if (r && r.notFound && r.errorCode === 'no-source') return negativeJob(env, jobId, jobTok.lang, 'no-source', r.error);
+          if (r && r.notFound && r.errorCode) return negativeJob(env, jobId, jobTok.lang, r.errorCode, r.error);
           if (r && r.started) return r.started;
         }).catch(() => {});
         if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(started);
-        return json({ status: 'translating', progress: 0, done: 0, total: null, eta_sec: 20, jobId, lang: jobTok.lang }, 202, { 'Retry-After': '8' });
+        return json({ status: 'translating', progress: 0, done: 0, total: null, eta_sec: 20, jobId, lang: jobTok.lang, fresh: wantFresh || undefined }, 202, { 'Retry-After': '8' });
       }
       const humanTok = payload ? decodeV5HumanToken(payload) : null;
       if (humanTok) {
@@ -622,6 +639,27 @@ async function handleRequest(request, env, ctx) {
         }
         try {
           const body = await fetchUpstreamSub(upstream.toString(), { allowHttp: false, extraHosts });
+          // v5.1 upstream mislabel guard (LIVE-PROVEN: a "si" file on
+          // tt0468569 is pure English) — never publish a wrong-language file
+          // under its claimed language; say so honestly and let the client
+          // fall back to the auto-translated entry.
+          const osToCode = { sin: 'si', tam: 'ta', eng: 'en', hin: 'hi', spa: 'es', fre: 'fr', kor: 'ko', jpn: 'ja' };
+          const claimCode = osToCode[humanTok.osLang] || humanTok.osLang;
+          if (isKnownLang(claimCode)) {
+            const scriptRe = scriptReOf(claimCode);
+            let meaningful = 0, ok = 0;
+            for (const c of parseSrtCues(body)) {
+              for (const ln of c.lines) {
+                const t = String(ln).replace(/[-–#\s.,!?'"…:;]/g, '');
+                if (t.length >= 2) { meaningful++; if (scriptRe.test(ln)) ok++; }
+              }
+            }
+            if (meaningful > 0 && ok / meaningful < 0.6) {
+              recordEvent('source', 'human-token', 'mislabel', null, 0,
+                'file labeled ' + humanTok.osLang + ' fails the script check — not published');
+              return json({ ok: false, errorCode: 'download-failed', error: 'upstream file labeled ' + humanTok.osLang + ' does not carry its language script (mislabeled upstream) — try the auto-translated entry' }, 502);
+            }
+          }
           await publishSrt(env, body, { token, permanent: true });
           return srtResponse(request, body, {
             lang: humanTok.osLang, quality: 'human', provider: 'bridge-cache',
@@ -706,7 +744,7 @@ async function handleRequest(request, env, ctx) {
     if (r.badRequest) return json({ ok: false, error: r.badRequest, subtitles: [] }, 400);
     if (r.started && ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(r.started);
     if (r.needsKey) return json({ ok: false, status: 'needs-key', error: r.needsKey, subtitles: [] });
-    if (r.notFound) return json({ ok: false, status: 'not-found', error: r.error || 'no subtitle found', hints: r.hints || [], subtitles: [] });
+    if (r.notFound) return json({ ok: false, status: 'not-found', errorCode: r.errorCode || 'no-source', error: r.error || 'no subtitle found', hints: r.hints || [], subtitles: [] });
     return json(subtitleJobBody(url.origin, r.job));
   }
 

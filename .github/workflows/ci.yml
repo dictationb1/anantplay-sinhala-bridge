@@ -75,6 +75,8 @@ jobs:
           node --check lab/verify_worker_v4_e2e.mjs
           node --check lab/verify_worker_v41_e2e.mjs
           node --check lab/verify_worker_v5_e2e.mjs
+          node --check lab/lab-config.mjs
+          node --check lab/verify_live_real_upstreams.mjs
           node --check tests/run-all.js
           python3 -m py_compile local-server/server.py
 

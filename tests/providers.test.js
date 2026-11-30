@@ -269,7 +269,8 @@ const ORIGIN = 'https://bridge.example';
   const hj2 = JSON.parse(await h2.text());
   check('health (KV bound): ok, no warning, provider listed', hj2.status === 'ok' && !hj2.storageWarn && hj2.storage === 'kv' && hj2.providers.azure.configured === true);
   const chain = chainOf(env);
-  check('chain: azure-only config → [azure]', chain.length === 1 && chain[0] === 'azure', JSON.stringify(chain));
+  check('chain: azure-only config → [azure] + the v5.1 keyless last resort google_gtx',
+    chain.length === 2 && chain[0] === 'azure' && chain[1] === 'google_gtx', JSON.stringify(chain));
 }
 
 // ── §8 needs-key honesty ──────────────────────────────────────────────────────
@@ -277,7 +278,7 @@ const ORIGIN = 'https://bridge.example';
   console.log('── §8 needs-key (no provider at all) ──');
   const m = mockProviders();
   const kv = kvMock();
-  const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?title=Clayface'), { SUBS_KV: kv });
+  const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?title=Clayface'), { SUBS_KV: kv, TRANSLATION_CHAIN: 'azure,google_v3,gemini' });
   const j = JSON.parse(await res.text());
   check('needs-key: names every provider option (not just GEMINI)', j.status === 'needs-key' && /AZURE_TRANSLATOR_KEY/.test(j.error) && /GOOGLE_V3_KEY/.test(j.error) && /GEMINI_API_KEY/.test(j.error));
   m.restore();

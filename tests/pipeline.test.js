@@ -279,7 +279,7 @@ const ORIGIN = 'https://bridge.example';
 {
   const m = mockUpstreams();
   const kv = kvMock();
-  const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?title=Clayface'), { SUBS_KV: kv });
+  const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?title=Clayface'), { SUBS_KV: kv, TRANSLATION_CHAIN: 'azure,google_v3,gemini' });
   const j = JSON.parse(await res.text());
   check('needs-key: honest status when no secret and no human sub', res.status === 200 && j.ok === false && j.status === 'needs-key' && /GEMINI_API_KEY/.test(j.error), JSON.stringify(j).slice(0, 140));
   check('needs-key: stremio clients still get an empty subtitles array', Array.isArray(j.subtitles) && j.subtitles.length === 0);

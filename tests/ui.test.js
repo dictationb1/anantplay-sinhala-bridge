@@ -115,8 +115,8 @@ check('Tab 4 opens: diagPane visible, other panes hidden',
   $('diagPane').hidden === false && $('setupPane').hidden === true && $('whisperPane').hidden === true);
 check('Tab 4: bridge status + 9 source rows + events rendered from /api/diag',
   $('diagStatus').children.length >= 8 && $('diagSources').children.length === 9 && $('diagEvents').children.length >= 1);
-check('Tab 4: provider breaker rows rendered',
-  $('diagProviders').children.length === 5);
+check('Tab 4: provider breaker rows rendered (6 incl. the v5.1 google_gtx fallback)',
+  $('diagProviders').children.length === 6);
 check('Tab 4: the initial report is auto-built into reportOut',
   $('reportOut').value.includes('# AnantPlay Sinhala/Tamil Bridge — Troubleshooting Report')
   && $('reportOut').value.includes(ORIGIN + '/manifest.json'));

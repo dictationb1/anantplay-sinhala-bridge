@@ -26,3 +26,6 @@ __pycache__/
 # misc
 *.log
 .DS_Store
+
+# v5.1: the generated [ai]-stripped lab boot config (lab/lab-config.mjs)
+wrangler.lab.toml

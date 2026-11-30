@@ -29,6 +29,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { createServer } from 'node:http';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
+import { writeLabConfig } from './lab-config.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 const args = process.argv.slice(2);
@@ -175,8 +176,9 @@ async function bootWrangler(vars) {
   try { spawnSync('rm', ['-rf', join(ROOT, '.wrangler', 'state')]); } catch (e) { /* best effort */ }
   const flat = [];
   for (const [k, v] of Object.entries(vars)) flat.push('--var', k + ':' + v);
+  writeLabConfig(ROOT); // [ai]-stripped config: local dev needs no login (lab-config.mjs)
   const child = spawn('node', [join(ROOT, 'node_modules', 'wrangler', 'bin', 'wrangler.js'),
-    'dev', '--port', String(PORT_WORKER), '--ip', '127.0.0.1',
+    'dev', '--config', 'wrangler.lab.toml', '--port', String(PORT_WORKER), '--ip', '127.0.0.1',
     // SUBS_KV is bound in wrangler.toml — local dev simulates it automatically
     // (miniflare's local KV, persisted under .wrangler/state). The lab proves
     // the worker runs in storage=kv mode, the production storage mode.
