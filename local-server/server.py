@@ -16,6 +16,10 @@ Serves the EXACT same endpoints as the Cloudflare Worker:
     GET  /api/search           → OpenSubtitles legacy REST (+ SubDL with X-SubDL-Key)
     POST /api/fetch-sub        → download .gz/.zip upstream, extract best .srt/.vtt,
                                  normalize, publish → real .srt URL
+    GET  /health, /api/status  → liveness + provider/source booleans (Worker parity)
+    GET  /api/diag             → the 1-tap Troubleshoot & Report diagnostic log
+                                 (bounded 25-event ring, ?probe=tt… dry source check,
+                                  zero keys/tokens/IPs — Worker parity)
     GET  /gemini-test          → health probe (used by the e2e test)
 
 Security (parity with worker/src/index.js):
@@ -43,11 +47,15 @@ import json
 import os
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 import zipfile
+from collections import deque
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -66,7 +74,11 @@ MAX_REDIRECTS = 3
 TIMEOUT = 15
 
 # Subtitle providers /api/fetch-sub may download from. Subdomains match too.
-DEFAULT_ALLOWED_HOSTS = ("opensubtitles.org", "opensubtitles.com", "subdl.com", "subdl.org", "piratelk.com")
+# v5 parity with worker/src/lib.js DEFAULT_ALLOWED_HOSTS (the unified fleet).
+DEFAULT_ALLOWED_HOSTS = (
+    "opensubtitles.org", "opensubtitles.com", "strem.io", "subdl.com", "subdl.org",
+    "piratelk.com", "zoom.lk", "baiscope.lk", "subz.lk", "thesubtitledb.org", "subsource.net",
+)
 ALLOWED_HOSTS = list(DEFAULT_ALLOWED_HOSTS)
 for _extra in (os.environ.get("SI_BRIDGE_ALLOWED_HOSTS") or "").split(","):
     _extra = _extra.strip().lower()
@@ -75,6 +87,9 @@ for _extra in (os.environ.get("SI_BRIDGE_ALLOWED_HOSTS") or "").split(","):
 
 TOKEN_RE = re.compile(r"[0-9a-f]{16}")
 HOST_HEADER_RE = re.compile(r"^(?:[A-Za-z0-9.\-]+|\[[0-9A-Fa-f:.]+\])(?::\d{1,5})?$")
+
+# v5: the audio envelope cap for /api/transcribe (a 10 MB audio + envelope slack)
+MAX_TRANSCRIBE_BODY = 14 * 1024 * 1024
 
 PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".home.arpa", ".intranet", ".lan")
 
@@ -329,6 +344,61 @@ def is_valid_token(token: str) -> bool:
     return bool(TOKEN_RE.fullmatch(token or ""))
 
 
+# ── v5: self-describing tokens (base64url JSON, the same codec as the worker) ──
+def _b64url_encode(s: str) -> str:
+    return base64.urlsafe_b64encode(s.encode("utf-8")).decode("ascii").rstrip("=")
+
+
+def _b64url_decode(s: str):
+    try:
+        pad = "=" * ((4 - len(s) % 4) % 4)
+        return base64.urlsafe_b64decode(s + pad).decode("utf-8")
+    except Exception:
+        return None
+
+
+def encode_v5_token(payload: dict) -> str:
+    return "v5" + _b64url_encode(json.dumps(payload))
+
+
+def decode_v5_token(token: str):
+    if not isinstance(token, str) or not token.startswith("v5") or not re.fullmatch(r"v5[A-Za-z0-9_-]{8,700}", token):
+        return None
+    raw = _b64url_decode(token[2:])
+    if not raw:
+        return None
+    try:
+        p = json.loads(raw)
+    except Exception:
+        return None
+    return p if isinstance(p, dict) else None
+
+
+# ── v5: the Stremio v3 manifest (the ONE URL for AnantPlay Settings) ────────
+def manifest(origin: str) -> dict:
+    return {
+        "id": "anantplay.si.subs.bridge",
+        "name": "AnantPlay Sinhala/Tamil Subtitle Bridge (local)",
+        "description": "සිංහල + தமிழ் උපසිරැසි — local zero-cloud mirror: human Sinhala/Tamil/English subtitles (OpenSubtitles, SubDL, PirateLK) over your LAN.",
+        "version": "5.0.0",
+        "resources": ["subtitles"],
+        "types": ["movie", "series"],
+        "idPrefixes": ["tt"],
+        "url": origin,
+        "behaviorHints": {"configurable": False},
+    }
+
+
+def parse_stremio_id(id_seg: str):
+    """'tt123', 'tt123:1', 'tt123:1:2' → (imdb, season, episode) or None (Subs.java:558)."""
+    m = re.fullmatch(r"(tt\d{4,10})(?::(\d{1,4})(?::(\d{1,5}))?)?", (id_seg or "").strip())
+    if not m:
+        return None
+    season = max(1, min(999, int(m.group(2)))) if m.group(2) else 0
+    episode = max(1, min(9999, int(m.group(3)))) if m.group(3) else 0
+    return m.group(1), season, episode
+
+
 def get_srt(token: str):
     if not is_valid_token(token):
         return None
@@ -339,7 +409,7 @@ def get_srt(token: str):
 
 
 # ─────────────────────────── upstream providers ───────────────────────────
-def open_subs_search(imdb: str, season: int, episode: int, langs=("sin", "eng")):
+def open_subs_search(imdb: str, season: int, episode: int, langs=("sin", "eng"), status_sink=None):
     url = "https://rest.opensubtitles.org/search/imdbid-" + urllib.parse.quote(imdb)
     url += "/sublanguageid-" + ",".join(langs)
     if season:
@@ -348,7 +418,13 @@ def open_subs_search(imdb: str, season: int, episode: int, langs=("sin", "eng"))
         url += f"/episode-{episode}"
     try:
         raw = safe_http_get(url, {"User-Agent": UA_OS, "Accept": "application/json"})
+        if status_sink:
+            status_sink(200)
         arr = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if status_sink:
+            status_sink(e.code)
+        return []
     except Exception:
         return []
     if not isinstance(arr, list):
@@ -370,7 +446,7 @@ def open_subs_search(imdb: str, season: int, episode: int, langs=("sin", "eng"))
     return out
 
 
-def subdl_search(imdb: str, season: int, episode: int, api_key: str):
+def subdl_search(imdb: str, season: int, episode: int, api_key: str, status_sink=None):
     if not api_key:
         return []
     q = {"imdb_id": imdb, "languages": "si,en", "dl": "1"}
@@ -381,7 +457,13 @@ def subdl_search(imdb: str, season: int, episode: int, api_key: str):
     url = "https://api.subdl.com/api/v1/subtitles?" + urllib.parse.urlencode(q)
     try:
         raw = safe_http_get(url, {"User-Agent": UA_GENERIC, "X-SubDL-Key": api_key})
+        if status_sink:
+            status_sink(200)
         j = json.loads(raw.decode("utf-8", "replace"))
+    except urllib.error.HTTPError as e:
+        if status_sink:
+            status_sink(e.code)
+        return []
     except Exception:
         return []
     arr = j.get("subtitles") or []
@@ -434,11 +516,86 @@ def fetch_upstream_sub(url: str) -> str:
     return clean
 
 
+# ─────────────── v5 diagnostic ring + privacy scrubber (/api/diag) ──────────
+RING_CAP = 25
+_RING = deque(maxlen=RING_CAP)          # bounded: zero unbounded memory growth
+_RING_LOCK = threading.Lock()
+
+_SECRET_PATTERNS = (
+    (re.compile(r"AIza[0-9A-Za-z_-]{10,}"), "[redacted]"),
+    (re.compile(r"gsk_[0-9A-Za-z_-]{10,}"), "[redacted]"),
+    (re.compile(r"sk-[0-9A-Za-z_-]{16,}"), "[redacted]"),
+    (re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{8,}"), "[redacted]"),
+    (re.compile(r"(?i)\b((?:api_key|apikey|key|token|access_token)=)[^&\s\"'<>]+"), r"\1[redacted]"),
+    (re.compile(r"(?i)\b[0-9a-f]{32,}\b"), "[redacted]"),
+)
+
+
+def scrub_secrets(text: str) -> str:
+    s = str(text or "")
+    for rx, repl in _SECRET_PATTERNS:
+        s = rx.sub(repl, s)
+    return s
+
+
+def redact_env_secrets(text: str) -> str:
+    s = str(text or "")
+    for name, v in os.environ.items():
+        if not re.search(r"(_KEY|_SECRET|_TOKEN|_KEY_HEAD|_KEY_TAIL)$", name):
+            continue
+        if isinstance(v, str) and len(v.strip()) >= 8:
+            s = s.replace(v, "[redacted]")
+    return s
+
+
+def record_event(kind: str, ident: str, status: str, code, ms: int, detail: str):
+    e = {
+        "t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "kind": str(kind)[:16], "id": str(ident)[:40], "status": str(status)[:12],
+        "code": code if isinstance(code, int) else (str(code)[:24] if code else None),
+        "ms": max(0, int(ms or 0)), "detail": scrub_secrets(detail)[:120],
+    }
+    with _RING_LOCK:
+        _RING.append(e)
+    return e
+
+
+def ring_events():
+    with _RING_LOCK:
+        return [dict(e) for e in reversed(_RING)]
+
+
+def ring_last_for(ident: str):
+    with _RING_LOCK:
+        for e in reversed(_RING):
+            if e["id"] == ident:
+                return dict(e)
+    return None
+
+
+# The 9 adapters (worker parity) — the local server runs the 3 marked local.
+SOURCE_FLEET = (
+    {"id": "piratelk", "adapter": "piratelk", "label": "piratelk.com", "tier": "lankan", "keyNeeded": False, "local": True},
+    {"id": "zoom", "adapter": "zoomlk", "label": "zoom.lk", "tier": "lankan", "keyNeeded": False, "local": False},
+    {"id": "baiscope", "adapter": "baiscope", "label": "baiscope.lk", "tier": "lankan", "keyNeeded": False, "local": False},
+    {"id": "subz", "adapter": "subz", "label": "subz.lk", "tier": "lankan", "keyNeeded": False, "local": False},
+    {"id": "opensubsLegacy", "adapter": "opensubtitles", "label": "OpenSubtitles", "tier": "global", "keyNeeded": False, "local": True},
+    {"id": "opensubsStremio", "adapter": "stremio", "label": "OpenSubtitles (Stremio addon)", "tier": "global", "keyNeeded": False, "local": False},
+    {"id": "thesubtitledb", "adapter": "thesubtitledb", "label": "TheSubtitleDB (incl. Whisper ai)", "tier": "global", "keyNeeded": False, "local": False},
+    {"id": "subdl", "adapter": "subdl", "label": "SubDL", "tier": "global", "keyNeeded": True, "local": True},
+    {"id": "subsource", "adapter": "subsource", "label": "Subsource", "tier": "global", "keyNeeded": True, "local": False},
+)
+
+
 # ─────────────────────────── dynamic catalog (live origin) ─────────────────
+SL_TV_BASE = "https://raw.githubusercontent.com/dictationb1/srilanka-anantplay/main"
+
+
 def catalog(origin: str):
-    """AnantPlay v2.23.1 shapes:
-    sources → Sources.parseIndex; sites → Cats.KEYS rows + index boolean;
-    deeplinks → {hostname: {movie,tv,episode}} (Sites.hostOf, no www.).
+    """AnantPlay v2.27.1 shapes (Sources.parseIndex / SourcesActivity #38):
+    sources → http(s) urls, dedupe by url, known types; sites → rows + index
+    boolean; deeplinks → {hostname: {movie,tv,episode}} (Sites.hostOf, no www.).
+    Includes the user's live Sri Lanka TV playlists + official live sites.
     """
     parsed = urllib.parse.urlsplit(origin)
     host = (parsed.hostname or "").lower()
@@ -447,7 +604,7 @@ def catalog(origin: str):
     site = {"name": "Sinhala Subtitle Bridge", "url": origin + "/", "index": True,
             "tags": ["Subtitles", "Sinhala"], "group": "More"}
     return {
-        "/index.json": {"name": "Sinhala Subtitle Bridge", "sources": [
+        "/index.json": {"name": "Sinhala Subtitle Bridge + Sri Lanka TV", "sources": [
             {
                 "id": origin,
                 "name": "Sinhala Subtitle Bridge",
@@ -461,6 +618,21 @@ def catalog(origin: str):
                 "description": "Auto-fill movie/tv/episode picks from AnantPlay Title Links.",
                 "type": "deeplinks",
                 "url": origin + "/deeplinks.json",
+            },
+            {
+                "id": "sl-iptv-all",
+                "name": "Sri Lanka IPTV Playlist",
+                "description": "Sri Lankan TV channels — curated direct streams by category, country and language.",
+                "type": "playlist",
+                "url": SL_TV_BASE + "/srilanka_category.m3u",
+                "languages": SL_TV_BASE + "/srilanka_language.m3u",
+            },
+            {
+                "id": "sl-official-live-sites",
+                "name": "Sri Lanka Official Live Sites",
+                "description": "Official Sri Lankan broadcaster live sites (Rupavahini, Derana, …) with mirrors.",
+                "type": "sites",
+                "url": SL_TV_BASE + "/srilanka_sites.json",
             },
         ]},
         "/sites.json": {
@@ -523,12 +695,222 @@ class Handler(BaseHTTPRequestHandler):
             return
         self._bytes(path.read_bytes(), ctype)
 
+    # ── v5: the human-token delivery (/sub/<v5token>.srt) ──────────────────
+    def _serve_v5_sub(self, token: str):
+        payload = decode_v5_token(token)
+        if not payload:
+            self._bytes(b"unknown token\n", "text/plain; charset=utf-8", 404)
+            return
+        if payload.get("k") == "job":
+            self._bytes(b"auto-translation runs on the Cloudflare Worker; this zero-cloud local server serves human subtitles only\n",
+                        "text/plain; charset=utf-8", 501)
+            return
+        if payload.get("k") != "h" or not isinstance(payload.get("u"), str):
+            self._bytes(b"unknown token\n", "text/plain; charset=utf-8", 404)
+            return
+        upstream = payload.get("u", "")
+        try:
+            assert_safe_upstream(upstream)
+        except ValueError as e:
+            self._json({"ok": False, "error": "blocked upstream: " + str(e)}, 400)
+            return
+        # a permanent local publish under the same token (a cache hit next time)
+        safe_name = re.sub(r"[^A-Za-z0-9_-]", "", token)[:180] or "v5"
+        path = STORE / (safe_name + ".srt")
+        if path.exists() and path.stat().st_size > 0:
+            self._bytes(path.read_bytes(), "application/x-subrip; charset=utf-8", 200,
+                        {"Cache-Control": "public, max-age=86400", "X-Sub-Quality": "human",
+                         "X-Sub-Lang": str(payload.get("l") or "sin")})
+            return
+        try:
+            text = fetch_upstream_sub(upstream)
+        except Exception as e:
+            self._bytes(("upstream subtitle failed: " + str(e) + "\n").encode(), "text/plain; charset=utf-8", 502)
+            return
+        try:
+            if not path.exists():
+                path.write_text(text, encoding="utf-8")
+        except Exception:
+            pass
+        self._bytes(text.encode("utf-8"), "application/x-subrip; charset=utf-8", 200,
+                    {"Cache-Control": "public, max-age=86400", "X-Sub-Quality": "human",
+                     "X-Sub-Lang": str(payload.get("l") or "sin")})
+
+    # ── v5: the pure AnantPlay listing (human sources only) ────────────────
+    def _serve_subtitles_listing(self, type_: str, id_seg: str):
+        vid = parse_stremio_id(id_seg.split("/")[0])
+        if not vid:
+            self._json({"ok": False, "error": "bad id (want tt1234567 or tt1234567:1:2)", "subtitles": []}, 400)
+            return
+        imdb, season, episode = vid
+        origin = self._origin()
+        key = self.headers.get("X-SubDL-Key") or ""
+        rows = []
+        for name, fn in (("opensubtitles", lambda: open_subs_search(imdb, season, episode)),
+                         ("subdl", lambda: subdl_search(imdb, season, episode, key)),
+                         ("piratelk", lambda: piratelk_search(imdb, ""))):
+            start = time.time()
+            try:
+                hits = [r for r in fn() if r.get("url")]
+                rows.extend(hits)
+                record_event("source", name, "ok" if hits else "empty", None,
+                             int((time.time() - start) * 1000), f"{len(hits)} hits")
+            except Exception as e:
+                record_event("source", name, "error", None,
+                             int((time.time() - start) * 1000), str(e))
+        # rank: sin first, then tam, then eng; downloads inside each group
+        groups = {"sin": [], "tam": [], "eng": []}
+        for r in rows:
+            lang = str(r.get("lang", "")).lower()[:3]
+            if lang in ("si", "sin"):
+                groups["sin"].append(r)
+            elif lang in ("ta", "tam"):
+                groups["tam"].append(r)
+            elif lang in ("en", "eng"):
+                groups["eng"].append(r)
+        entries = []
+        seen = set()
+        for os_code in ("sin", "tam", "eng"):
+            for r in sorted(groups[os_code], key=lambda x: -(x.get("downloads") or 0))[:3]:
+                if r["url"] in seen:
+                    continue
+                seen.add(r["url"])
+                entries.append({
+                    "id": "local:" + r.get("provider", "x") + ":" + str(r.get("id", "")),
+                    "url": origin + "/sub/" + encode_v5_token({"k": "h", "u": r["url"], "l": os_code,
+                                                               "r": str(r.get("release", ""))[:100]}) + ".srt",
+                    "lang": os_code,
+                    "subtitleFileName": str(r.get("release") or "subtitle")[:120] + ".srt",
+                })
+        self._json({"ok": True, "version": "5.0.0", "subtitles": entries,
+                    "cacheMaxAge": 300, "staleRevalidate": 3600,
+                    "note": "local zero-cloud server: human subtitles only — deploy the Worker for auto-translation"})
+
+    # ── v5: /api/diag — the 1-tap Troubleshoot & Report system (parity) ────
+    def _source_health(self):
+        out = []
+        for f in SOURCE_FLEET:
+            out.append({"id": f["id"], "adapter": f["adapter"], "label": f["label"],
+                        "tier": f["tier"], "keyNeeded": f["keyNeeded"],
+                        "lastSeen": ring_last_for(f["adapter"])})
+        return out
+
+    def _run_probe(self, q):
+        probe_in = (q.get("probe") or [""])[0].strip()[:120]
+        if not probe_in:
+            return None
+        t0 = time.time()
+        season = _safe_int((q.get("season") or ["0"])[0], 0, 999)
+        episode = _safe_int((q.get("episode") or ["0"])[0], 0, 9999)
+        type_ = "series" if (q.get("type") or [""])[0] == "series" else "movie"
+        if type_ != "series":
+            season = episode = 0
+        if not re.fullmatch(r"tt\d{4,10}", probe_in):
+            return {"input": probe_in, "resolved": None, "legs": [],
+                    "elapsedMs": int((time.time() - t0) * 1000),
+                    "anantPlayBudget": {"retryBudgetSec": 35, "satisfied": True},
+                    "note": "the zero-cloud local server probes IMDb ids only (title resolution needs the Worker's Cinemeta); a TV channel is not a movie — use the Sri Lanka TV index"}
+        key = self.headers.get("X-SubDL-Key") or os.environ.get("SUBDL_API_KEY") or ""
+        legs = []
+        codes = {}
+
+        def timed(adapter, display, fn, sink_name=None):
+            start = time.time()
+            sink = (lambda code: codes.__setitem__(sink_name, code)) if sink_name else None
+            try:
+                rows = fn(sink) if sink else fn()
+                ms = int((time.time() - start) * 1000)
+                hits = len([r for r in rows if r.get("url")])
+                status = "ok" if hits else "empty"
+                code = codes.get(sink_name)
+                record_event("source", adapter, status, code, ms, f"{hits} hits (probe)")
+                legs.append({"id": display, "status": status, "httpStatus": code, "ms": ms, "hits": hits})
+            except Exception as e:
+                ms = int((time.time() - start) * 1000)
+                msg = scrub_secrets(str(e))[:120]
+                record_event("source", adapter, "error", codes.get(sink_name), ms, msg + " (probe)")
+                legs.append({"id": display, "status": "error", "httpStatus": codes.get(sink_name),
+                             "ms": ms, "hits": 0, "error": msg})
+
+        timed("opensubtitles", "opensubsLegacy",
+              lambda sink: open_subs_search(probe_in, season, episode, ("sin", "tam", "eng"), sink), "os")
+        if key:
+            timed("subdl", "subdl", lambda sink: subdl_search(probe_in, season, episode, key, sink), "subdl")
+        else:
+            legs.append({"id": "subdl", "status": "skipped", "httpStatus": None, "ms": 0, "hits": 0,
+                         "reason": "no key (X-SubDL-Key or SUBDL_API_KEY env) — optional source"})
+        legs.append({"id": "piratelk", "status": "skipped", "httpStatus": None, "ms": 0, "hits": 0,
+                     "reason": "hint-only locally (the Worker runs the full PirateLK adapter)"})
+        for f in SOURCE_FLEET:
+            if not f["local"] and f["adapter"] != "subdl":
+                legs.append({"id": f["id"], "status": "skipped", "httpStatus": None, "ms": 0, "hits": 0,
+                             "reason": "worker-only adapter — deploy the Cloudflare Worker for the full fleet"})
+        elapsed = int((time.time() - t0) * 1000)
+        return {"input": probe_in, "resolved": {"imdb": probe_in, "title": "", "type": type_,
+                                                "season": season, "episode": episode},
+                "legs": legs, "elapsedMs": elapsed,
+                "anantPlayBudget": {"retryBudgetSec": 35, "satisfied": elapsed <= 35000,
+                                    "note": "Official AnantPlay v2.27.1 retries a 202 at +10 s/+25 s (~35 s budget)"}}
+
+    def _serve_diag(self, q):
+        groq = bool((self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip())
+        providers = {}
+        for pid, label, kind in (("pa", "translate-pa (Chrome, keyless)", "mt"),
+                                 ("azure", "Azure Translator F0", "mt"),
+                                 ("google_v3", "Google Translation v2/v3", "mt"),
+                                 ("gemini", "Gemini Flash (waterfall)", "llm"),
+                                 ("workers_ai", "Workers AI (Llama 3.2)", "llm")):
+            providers[pid] = {"configured": False, "label": label, "kind": kind,
+                              "breaker": {"state": "ok", "cooldownSec": 0}}
+        body = {
+            "ok": True, "version": "5.0.0",
+            "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "mode": "local",
+            "runtime": {"kvBound": False, "aiBound": False, "storage": "local-disk",
+                        "storageWarn": "local zero-cloud server: ./subs directory (24h TTL) — the Worker's SUBS_KV gives the permanent cache"},
+            "translation": {"chainSi": [], "chainTa": [], "providers": providers},
+            "whisper": {"groq": groq, "workers_ai": False},
+            "sources": self._source_health(),
+            "events": ring_events(),
+            "limits": {"ringCap": RING_CAP, "sourceTimeoutMs": 4000},
+            "privacy": {"scrubbed": True,
+                        "note": "API keys, tokens and client IPs are never included in this report"},
+        }
+        probe = self._run_probe(q)
+        if probe:
+            body["probe"] = probe
+        text = redact_env_secrets(scrub_secrets(json.dumps(body)))
+        for h in ("X-SubDL-Key", "X-Subsource-Key", "X-Groq-Key", "X-Gemini-Key"):
+            v = (self.headers.get(h) or "").strip()
+            if len(v) >= 8:
+                text = text.replace(v, "[redacted]")
+        self._bytes(text.encode("utf-8"), "application/json; charset=utf-8", 200,
+                    {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    def _serve_status(self):
+        groq = bool((self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip())
+        self._json({
+            "ok": True, "version": "5.0.0", "mode": "local",
+            "storage": "local-disk",
+            "secrets": {"azure": False, "google_v3": False, "gemini": False,
+                        "subdl": bool(os.environ.get("SUBDL_API_KEY")),
+                        "subsource": False, "groq": groq, "workers_ai": False},
+            "providers": {}, "translationChain": [],
+            "sources": [{"id": f["adapter"], "label": f["label"], "tier": f["tier"], "key": f["keyNeeded"]}
+                        for f in SOURCE_FLEET],
+            "pivotOrder": ["en", "hi", "ta", "es", "fr", "ko", "ja"],
+            "whisper": {"groq": groq, "workers_ai": False, "maxTranscribeBytes": 10 * 1024 * 1024},
+            "languages": {"count": 18, "default": "si"},
+            "translatePa": {"enabled": False},
+            "note": "local zero-cloud server: human subtitles + Groq transcription; auto-translation runs on the Worker",
+        })
+
     # dispatch ------------------------------------------------------------
     def do_OPTIONS(self):
         self.send_response(204)
         self.send_header("Access-Control-Allow-Origin", "*")
         self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-SubDL-Key, X-Gemini-Key")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, X-SubDL-Key, X-Gemini-Key, X-Subsource-Key, X-Groq-Key")
         self.send_header("Content-Length", "0")
         self.end_headers()
 
@@ -546,6 +928,14 @@ class Handler(BaseHTTPRequestHandler):
         q = urllib.parse.parse_qs(url.query)
 
         # the REAL subtitle delivery (BUG #1 fix) — HTTP 200 x-subrip
+        # v5: a self-describing human token names ONE upstream file; it is
+        # SSRF-guarded here (the payload is attacker-writable by design), fetched,
+        # extracted, published permanently and served. A job token names a
+        # translation job — the zero-cloud local server cannot translate.
+        m5 = re.fullmatch(r"/sub/(v5[A-Za-z0-9_-]{8,700})\.srt", p)
+        if m5:
+            self._serve_v5_sub(m5.group(1))
+            return
         m = re.fullmatch(r"/sub/([0-9a-f]{16})\.srt", p)
         if m:
             text = get_srt(m.group(1))
@@ -554,6 +944,33 @@ class Handler(BaseHTTPRequestHandler):
             else:
                 self._bytes(text.encode("utf-8"), "application/x-subrip; charset=utf-8", 200,
                             {"Cache-Control": "public, max-age=86400", "X-Content-Type-Options": "nosniff"})
+            return
+
+        # v5: the Stremio v3 manifest (Settings → Player → Subtitle addon URL)
+        if p == "/manifest.json":
+            self._json(manifest(self._origin()))
+            return
+
+        # v5: liveness + status + the 1-tap diagnostic log (Worker parity)
+        if p == "/health":
+            self._json({"ok": True, "status": "ok", "version": "5.0.0", "mode": "local",
+                        "storage": "local-disk",
+                        "sources": [{"id": f["adapter"], "label": f["label"], "tier": f["tier"], "key": f["keyNeeded"]}
+                                    for f in SOURCE_FLEET],
+                        "whisper": {"groq": bool((self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip()),
+                                    "workers_ai": False}})
+            return
+        if p == "/api/status":
+            self._serve_status()
+            return
+        if p == "/api/diag":
+            self._serve_diag(q)
+            return
+
+        # v5: the PURE AnantPlay listing (Subs.find() sends no query params)
+        msub = re.fullmatch(r"/subtitles/(movie|series)/([^/]+)\.json", p)
+        if msub and not q:
+            self._serve_subtitles_listing(msub.group(1), msub.group(2))
             return
 
         cat = catalog(self._origin())
@@ -585,10 +1002,16 @@ class Handler(BaseHTTPRequestHandler):
             for name, fn in (("opensubtitles", lambda: open_subs_search(imdb, season, episode)),
                              ("subdl", lambda: subdl_search(imdb, season, episode, key)),
                              ("piratelk", lambda: piratelk_search(imdb, title))):
+                start = time.time()
                 try:
-                    results += [r for r in fn() if r.get("url")]
-                except Exception:
+                    hits = [r for r in fn() if r.get("url")]
+                    results += hits
+                    record_event("source", name, "ok" if hits else "empty", None,
+                                 int((time.time() - start) * 1000), f"{len(hits)} hits")
+                except Exception as e:
                     failed.append(name)
+                    record_event("source", name, "error", None,
+                                 int((time.time() - start) * 1000), str(e))
             self._json({"ok": True, "imdb": imdb, "season": season, "episode": episode,
                         "count": len(results), "results": results, "failed": failed})
             return
@@ -599,6 +1022,99 @@ class Handler(BaseHTTPRequestHandler):
 
         self._json({"ok": False, "error": "not found"}, 404)
 
+    # ── v5: the Whisper audio-to-SRT studio (Groq-only, honest 501 without a key) ──
+    def _post_transcribe(self, body: bytes):
+        ctype = self.headers.get("Content-Type") or ""
+        audio = None
+        mime = ""
+        imdb = ""
+        name = "whisper-clip"
+        MAX_AUDIO = 10 * 1024 * 1024
+        if ctype.startswith("multipart/form-data"):
+            parts = _parse_multipart(body, ctype)
+            f = parts.get("file") or parts.get("audio")
+            if not f or not f.get("data"):
+                self._json({"ok": False, "error": "no file field (multipart: file, optional langs, imdb, name)"}, 400)
+                return
+            audio = f["data"]
+            mime = f.get("type", "")
+            imdb = (parts.get("imdb") or {}).get("data", b"").decode("utf-8", "replace").strip()
+            name = (parts.get("name") or {}).get("data", b"whisper-clip").decode("utf-8", "replace").strip()[:100]
+        else:
+            try:
+                j = json.loads(body.decode("utf-8", "replace"))
+            except Exception:
+                self._json({"ok": False, "error": "bad json (or use multipart/form-data with a file field)"}, 400)
+                return
+            b64 = j.get("b64") or ""
+            if not b64:
+                self._json({"ok": False, "error": "missing \"b64\" (base64 audio) or use multipart"}, 400)
+                return
+            try:
+                audio = base64.b64decode(b64, validate=False)
+            except Exception:
+                self._json({"ok": False, "error": "bad base64"}, 400)
+                return
+            mime = str(j.get("mime") or j.get("type") or "")
+            imdb = str(j.get("imdb") or "").strip()
+            name = str(j.get("name") or "whisper-clip")[:100]
+        if not audio:
+            self._json({"ok": False, "error": "empty audio"}, 400)
+            return
+        if len(audio) > MAX_AUDIO:
+            self._json({"ok": False, "error": "audio too large (10 MB max per request — split longer audio into chunks)"}, 413)
+            return
+        mt = (mime or "").split(";")[0].strip().lower()
+        if not (mt.startswith("audio/") or mt in ("video/mp4", "video/webm", "video/x-matroska", "application/ogg")):
+            self._json({"ok": False, "error": "not an audio content type: " + (mt or "(none)")}, 415)
+            return
+        if imdb and not re.fullmatch(r"tt\d{4,10}", imdb):
+            self._json({"ok": False, "error": "bad imdb (want tt1234567)"}, 400)
+            return
+        key = (self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip()
+        if not key:
+            self._json({"ok": False, "error": "the zero-cloud local server transcribes only with YOUR OWN Groq key (set X-Groq-Key or the GROQ_API_KEY env). Workers-AI whisper needs the Cloudflare Worker deployment."}, 501)
+            return
+        # Groq whisper-large-v3-turbo, verbose_json → real segment timestamps
+        boundary = "----siBridgeLocal" + uuid.uuid4().hex
+        mp = io.BytesIO()
+        ext = "wav" if "wav" in mt else ("mp4" if "mp4" in mt else "mp3")
+        mp.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"file\"; filename=\"clip." + ext + "\"\r\nContent-Type: " + mt + "\r\n\r\n").encode())
+        mp.write(audio)
+        mp.write(("\r\n--" + boundary + "\r\nContent-Disposition: form-data; name=\"model\"\r\n\r\nwhisper-large-v3-turbo\r\n").encode())
+        mp.write(("--" + boundary + "\r\nContent-Disposition: form-data; name=\"response_format\"\r\n\r\nverbose_json\r\n").encode())
+        mp.write(("--" + boundary + "--\r\n").encode())
+        req = urllib.request.Request("https://api.groq.com/openai/v1/audio/transcriptions", data=mp.getvalue(), method="POST", headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "multipart/form-data; boundary=" + boundary,
+        })
+        try:
+            with urllib.request.urlopen(req, timeout=120) as r:
+                ans = json.loads(r.read().decode("utf-8", "replace"))
+        except Exception as e:
+            self._json({"ok": False, "error": "groq failed: " + str(e)[:200]}, 502)
+            return
+        cues = []
+        for seg in ans.get("segments") or []:
+            start = max(0.0, float(seg.get("start") or 0))
+            end = max(start + 0.5, float(seg.get("end") or start + 2))
+            text = re.sub(r"\s+", " ", str(seg.get("text") or "")).strip()
+            if text:
+                cues.append((start, end, text))
+        if not cues:
+            self._json({"ok": False, "error": "transcription produced no timed cues"}, 422)
+            return
+        srt = "\n\n".join(
+            str(i + 1) + "\n" + _ms_to_srt_ts(start * 1000) + " --> " + _ms_to_srt_ts(end * 1000) + "\n" + text
+            for i, (start, end, text) in enumerate(cues)) + "\n"
+        token16, _ = publish_srt(srt)
+        result = {"ok": True, "provider": "groq-whisper-large-v3-turbo", "cues": len(cues),
+                  "transcript": {"token": token16, "url": self._origin() + "/sub/" + token16 + ".srt", "lang": "eng"},
+                  "langs": {}, "note": "the local server publishes the transcript; auto-translation runs on the Worker"}
+        if imdb:
+            result["imdb"] = imdb
+        self._json(result)
+
     def do_POST(self):
         url = urllib.parse.urlparse(self.path)
         p = url.path
@@ -606,11 +1122,18 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY:
+        # v5: /api/transcribe carries audio — its own, larger cap (≤10 MB audio
+        # ≈ ≤14 MB envelope). Every other POST keeps the 2 MB subtitle cap.
+        cap = MAX_TRANSCRIBE_BODY if p == "/api/transcribe" else MAX_BODY
+        if length < 0 or length > cap:
             self.close_connection = True
-            self._json({"ok": False, "error": "request body too large (2 MB subtitle max)"}, 413)
+            self._json({"ok": False, "error": "request body too large"}, 413)
             return
         body = self.rfile.read(length) if length else b""
+
+        if p == "/api/transcribe":
+            self._post_transcribe(body)
+            return
 
         if p == "/api/publish-srt":
             ctype = self.headers.get("Content-Type") or ""
@@ -689,6 +1212,39 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         self._json({"ok": False, "error": "not found"}, 404)
+
+
+# ── v5: minimal multipart/form-data parser (name/filename/type/data) ────────
+def _parse_multipart(body: bytes, ctype: str):
+    parts = {}
+    bm = re.search(r'boundary=?"?([^";]+)"?', ctype or "")
+    if not bm:
+        return parts
+    boundary = bm.group(1).encode()
+    for part in body.split(b"--" + boundary):
+        if part in (b"--", b"--\r\n", b"") or part == b"\r\n":
+            continue
+        seg = part.strip(b"\r\n")
+        head, sep, data = seg.partition(b"\r\n\r\n")
+        if not sep:
+            # a data-only part
+            continue
+        nm = re.search(rb'name=?"([^";]+)"?', head)
+        fn = re.search(rb'filename=?"([^"]*)"?', head)
+        tp = re.search(rb"Content-Type:\s*([^\r\n]+)", head, re.I)
+        if not nm:
+            continue
+        parts[nm.group(1).decode("utf-8", "replace")] = {
+            "data": data,
+            "filename": (fn.group(1).decode("utf-8", "replace") if fn else ""),
+            "type": (tp.group(1).decode("utf-8", "replace").strip() if tp else ""),
+        }
+    return parts
+
+
+def _ms_to_srt_ts(ms: float) -> str:
+    t = max(0, int(ms))
+    return "%02d:%02d:%02d,%03d" % (t // 3600000, (t % 3600000) // 60000, (t % 60000) // 1000, t % 1000)
 
 
 def _safe_int(raw, default, maximum):

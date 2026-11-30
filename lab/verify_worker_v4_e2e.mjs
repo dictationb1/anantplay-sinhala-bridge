@@ -111,6 +111,18 @@ let osSrvRef = null;   // the lab's OS mirror, reused for the fixture download
 function mockOs(port) {
   const srv = createServer((req, res) => {
     const path = String(req.url || '');
+    // v5 fleet hermeticity: the Lankan robots answer keeps those legs off, and
+    // TheSubtitleDB mirror answers an empty items list
+    if (path === '/robots.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('User-agent: *\nDisallow: /');
+      return;
+    }
+    if (path.startsWith('/v1/by-imdb/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ subtitles: { items: [] } }));
+      return;
+    }
     if (path.startsWith('/search/')) {
       if (/sublanguageid-sin/.test(path)) { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('[]'); return; }
       if (/sublanguageid-eng/.test(path) && /imdbid-0?(34890576|468569)/.test(path)) {
@@ -221,6 +233,11 @@ async function main() {
       GEMINI_API_KEY: 'lab-gemini-key',
       GEMINI_API_BASE: 'http://127.0.0.1:' + PORT_AZURE, // reuse: never reached (azure/google healthy)
       OS_REST_BASE: 'http://127.0.0.1:8895',
+      TSDB_BASE: 'http://127.0.0.1:8895',
+      PIRATELK_BASE: 'http://127.0.0.1:8895',
+      ZOOMLK_BASE: 'http://127.0.0.1:8895',
+      BAISCOPE_BASE: 'http://127.0.0.1:8895',
+      SUBZ_BASE: 'http://127.0.0.1:8895',
       STREMIO_OS_BASE: 'http://127.0.0.1:8895',   // keep the addon leg on the mirror too —
       CINEMETA_BASE: 'http://127.0.0.1:8895',     // the lab must be hermetic: NO real upstream
       ALLOWED_SUB_HOSTS: '127.0.0.1',             // allow the loopback fixture download (lab only)
@@ -248,7 +265,7 @@ async function main() {
     check('1,500-cue movie → 3 compact batches', first.total === 3 && first.cues === 1500, 'total=' + first.total + ' cues=' + first.cues);
 
     // fire 8 concurrent polls while the job runs — NONE may spawn a duplicate run
-    const polls = await Promise.all(Array.from({ length: 8 }, () => fetch(base + '/subtitles/movie/tt34890576.json').then((x) => x.json())));
+    const polls = await Promise.all(Array.from({ length: 8 }, () => fetch(base + '/subtitles/movie/tt34890576.json?lang=si').then((x) => x.json())));
     check('8 concurrent polls all answered progress (single-flight, no lockup)', polls.every((p) => p.status === 'translating' || p.status === 'done'));
 
     // poll until done
@@ -287,12 +304,12 @@ async function main() {
     // ── D. the permanent KV cache: second fetch < 50 ms, zero provider calls ──
     console.log('\n── D. permanent KV cache ──');
     const c0 = Date.now();
-    const second = await (await fetch(base + '/subtitles/movie/tt34890576.json')).json();
+    const second = await (await fetch(base + '/subtitles/movie/tt34890576.json?lang=si')).json();
     const cachedMs = Date.now() - c0;
     check('cached second fetch: done with the SAME si token', second.status === 'done' && second.si.token === first.si.token, second.si && second.si.token);
     check('cached second fetch < 50 ms', cachedMs < 50, cachedMs + ' ms');
     const callsNow = azure.state.calls + google.state.calls;
-    await (await fetch(base + '/subtitles/movie/tt34890576.json')).json();
+    await (await fetch(base + '/subtitles/movie/tt34890576.json?lang=si')).json();
     check('cached fetches burn ZERO provider quota', azure.state.calls + google.state.calls === callsNow);
 
     // ── E. the circuit breaker keeps protecting the SECOND movie too ──
@@ -326,7 +343,7 @@ async function main() {
     })).json();
     check('direct: cast .srt accepted, translation starts', d1.status === 'translating' || d1.status === 'done', d1.status);
     for (;;) {
-      const dj = await (await fetch(base + '/subtitles/movie/tt0000001.json')).json(); // unrelated: just a beat
+      const dj = await (await fetch(base + '/subtitles/movie/tt0000001.json?lang=si')).json(); // unrelated: just a beat
       if (dj) break;
     }
     let dDone = null;

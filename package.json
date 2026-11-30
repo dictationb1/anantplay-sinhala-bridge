@@ -1,8 +1,8 @@
 {
   "name": "anantplay-si-subs-bridge",
-  "version": "4.1.0",
+  "version": "5.0.0",
   "private": true,
-  "description": "Multi-language (18) cinema-grade EN→X subtitle engine v4.1: translate-pa → azure → google_v3 → gemini → workers_ai failover, two-stage base-NMT + cinema polish, real-HTTP .srt delivery for AnantPlay (Cloudflare Worker + LAN local server)",
+  "description": "ONE-URL Sinhala/Tamil/English subtitle engine v5 for Official AnantPlay (v2.27.1+): Stremio-addon contract + Sri Lankan human-source fleet (piratelk/zoom/baiscope/subz) + TheSubtitleDB Whisper-ai + multi-language pivot translation (EN\u2192HI\u2192TA/SI\u2192ES\u2192FR\u2192KO\u2192JA) + <25s HTTP-202 lazy delivery + Whisper audio-to-SRT studio (Cloudflare Worker + LAN local server)",
   "main": "worker/src/index.js",
   "type": "module",
   "engines": {
@@ -15,17 +15,19 @@
     "test:security": "node tests/security.test.js",
     "test:pipeline": "node tests/pipeline.test.js",
     "test:local": "python3 -m unittest discover -s tests -p 'local_server_test.py' -v",
-    "lab": "node lab/verify_worker_v4_e2e.mjs",
+    "test:v41": "node tests/v41.test.js",
+    "test:v50": "node tests/v50.test.js",
+    "test:diag": "node tests/diag.test.js",
+    "lab": "node lab/verify_worker_v5_e2e.mjs",
     "lab:v3": "node lab/verify_worker_e2e.mjs",
     "lab:v4": "node lab/verify_worker_v4_e2e.mjs",
-    "lab:remote": "node lab/verify_worker_e2e.mjs --target https://anantplay-si-subs-bridge.techworldlk.workers.dev",
-    "syntax": "node --check worker/src/lib.js && node --check worker/src/languages.js && node --check worker/src/cinema.js && node --check worker/src/pipeline.js && node --check worker/src/providers.js && node --check worker/src/index.js && node --check bridge-ui/public/app.js && node --check lab/verify_worker_e2e.mjs && node --check lab/verify_worker_v4_e2e.mjs && node --check lab/verify_worker_v41_e2e.mjs && node --check tests/run-all.js && python3 -m py_compile local-server/server.py",
-    "deploy:dry": "wrangler deploy --dry-run",
     "lab:v41": "node lab/verify_worker_v41_e2e.mjs",
-    "test:providers": "node tests/providers.test.js",
-    "test:v41": "node tests/v41.test.js",
-    "scan:secrets": "! grep -rInE 'AIza[0-9A-Za-z_-]{20,}' --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.wrangler .",
-    "lab:all": "node lab/verify_worker_v4_e2e.mjs && node lab/verify_worker_v41_e2e.mjs"
+    "lab:v5": "node lab/verify_worker_v5_e2e.mjs",
+    "lab:all": "node lab/verify_worker_e2e.mjs && node lab/verify_worker_v4_e2e.mjs && node lab/verify_worker_v41_e2e.mjs && node lab/verify_worker_v5_e2e.mjs",
+    "remote": "node lab/verify_remote.mjs",
+    "syntax": "node --check worker/src/lib.js && node --check worker/src/languages.js && node --check worker/src/cinema.js && node --check worker/src/ring.js && node --check worker/src/sources.js && node --check worker/src/transcribe.js && node --check worker/src/diag.js && node --check worker/src/pipeline.js && node --check worker/src/providers.js && node --check worker/src/index.js && node --check bridge-ui/public/app.js && node --check lab/verify_worker_e2e.mjs && node --check lab/verify_worker_v4_e2e.mjs && node --check lab/verify_worker_v41_e2e.mjs && node --check lab/verify_worker_v5_e2e.mjs && node --check tests/run-all.js && python3 -m py_compile local-server/server.py",
+    "deploy:dry": "wrangler deploy --dry-run",
+    "scan:secrets": "! grep -rInE 'AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}' --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.wrangler ."
   },
   "devDependencies": {
     "wrangler": "4.166.0"

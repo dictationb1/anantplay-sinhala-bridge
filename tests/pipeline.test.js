@@ -119,6 +119,14 @@ function mockUpstreams(opts) {
     }
     if (url.indexOf('subdl') >= 0) return new Response(JSON.stringify({}), { status: 200 });
     if (url.indexOf('piratelk') >= 0) return new Response('User-agent: *\nDisallow:', { status: 200 });
+    if (url.indexOf('zoom.lk') >= 0 || url.indexOf('baiscope.lk') >= 0 || url.indexOf('subz.lk') >= 0) {
+      return new Response('User-agent: *\nDisallow: /', { status: 200 }); // v5 fleet: Lankan legs stay off (robots)
+    }
+    if (url.indexOf('thesubtitledb.org') >= 0) {
+      return new Response(JSON.stringify({ subtitles: { items: [] } }), { status: 200 }); // v5 fleet: tsdb empty
+    }
+    if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+
     return origFetch(url, init);
   };
   return {
@@ -191,7 +199,7 @@ const ORIGIN = 'https://bridge.example';
   // cached second fetch: no upstream calls, fast
   const calls0 = m.spy.os;
   const t0 = Date.now();
-  const res2 = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt0468569.json'), { SUBS_KV: kv }, ctx);
+  const res2 = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt0468569.json?lang=si'), { SUBS_KV: kv }, ctx);
   const ms = Date.now() - t0;
   const j2 = JSON.parse(await res2.text());
   check('dark knight: cached second fetch does not re-search upstream', m.spy.os === calls0, m.spy.os + ' vs ' + calls0);
@@ -256,7 +264,7 @@ const ORIGIN = 'https://bridge.example';
 
   // final job state via /subtitles: done, cached, no upstream churn
   const callsOs = m.spy.os, callsGem = m.spy.gemini;
-  const res3 = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json'), env, ctx);
+  const res3 = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?lang=si'), env, ctx);
   const j3 = JSON.parse(await res3.text());
   await Promise.all(ctx.waited);
   check('clayface: job reports done with cue count', j3.status === 'done' && j3.cues === 100, JSON.stringify(j3).slice(0, 120));
@@ -306,7 +314,9 @@ const ORIGIN = 'https://bridge.example';
   const badType = await handleRequest(new Request(ORIGIN + '/subtitles/banana/tt34890576.json'), { SUBS_KV: kv });
   check('subtitles: bad type → 404 (route miss)', badType.status === 404, badType.status);
   const badId = await handleRequest(new Request(ORIGIN + '/subtitles/movie/wrong-id.json'), { SUBS_KV: kv });
-  check('subtitles: bad id → 404 (route miss)', badId.status === 404, badId.status);
+  // v5: a bad id now answers an explicit 400 + an empty `subtitles` list (a
+  // Stremio client must never see a 404 HTML body), not a silent route miss.
+  check('subtitles: bad id → 400 with an empty subtitles list (v5 contract)', badId.status === 400 && (await badId.json()).subtitles.length === 0, badId.status);
   const unknown = await handleRequest(new Request(ORIGIN + '/api/paired/movie:tt9999999:0:0.json'), { SUBS_KV: kv });
   check('paired: unknown job → 404 with guidance', unknown.status === 404 && (await unknown.json()).ok === false);
   const health = await handleRequest(new Request(ORIGIN + '/health'), {});
@@ -349,6 +359,14 @@ const ORIGIN = 'https://bridge.example';
     }
     if (url.indexOf('subdl') >= 0) return new Response(JSON.stringify({}), { status: 200 });
     if (url.indexOf('piratelk') >= 0) return new Response('User-agent: *\nDisallow:', { status: 200 });
+    if (url.indexOf('zoom.lk') >= 0 || url.indexOf('baiscope.lk') >= 0 || url.indexOf('subz.lk') >= 0) {
+      return new Response('User-agent: *\nDisallow: /', { status: 200 }); // v5 fleet: Lankan legs stay off (robots)
+    }
+    if (url.indexOf('thesubtitledb.org') >= 0) {
+      return new Response(JSON.stringify({ subtitles: { items: [] } }), { status: 200 }); // v5 fleet: tsdb empty
+    }
+    if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+
     return origFetch(url, init);
   };
   const kv = kvMock();
@@ -378,11 +396,19 @@ const ORIGIN = 'https://bridge.example';
     }
     if (url.indexOf('opensubtitles-v3.strem.io') >= 0 || url.indexOf('subdl') >= 0) return new Response(JSON.stringify({ subtitles: [] }), { status: 200 });
     if (url.indexOf('piratelk') >= 0) return new Response('User-agent: *\nDisallow:', { status: 200 });
+    if (url.indexOf('zoom.lk') >= 0 || url.indexOf('baiscope.lk') >= 0 || url.indexOf('subz.lk') >= 0) {
+      return new Response('User-agent: *\nDisallow: /', { status: 200 }); // v5 fleet: Lankan legs stay off (robots)
+    }
+    if (url.indexOf('thesubtitledb.org') >= 0) {
+      return new Response(JSON.stringify({ subtitles: { items: [] } }), { status: 200 }); // v5 fleet: tsdb empty
+    }
+    if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+
     return origFetch(url, init);
   };
   const kv = kvMock();
   const ctx = { waited: [], waitUntil(p) { this.waited.push(p); } };
-  const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt0468569.json'), { SUBS_KV: kv }, ctx);
+  const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt0468569.json?lang=si'), { SUBS_KV: kv }, ctx);
   const j = JSON.parse(await res.text());
   check('http→https: the legacy http:// link was fetched over https', j.status === 'done' && sawUrl.startsWith('https://dl.opensubtitles.org/'), sawUrl);
   await Promise.all(ctx.waited);

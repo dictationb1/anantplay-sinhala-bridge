@@ -1,191 +1,119 @@
-# SETUP (සිංහල) — AnantPlay උපසිරැසි පාලම v4.1 (භාෂා 18) + LAN v2.1
+# SETUP (සිංහල) — AnantPlay සිංහල / දෙමළ උපසිරැසි පාලම v5.0
 
-මෙය AnantPlay එක **කැපගසා නොවී** (zero-fork) සිංහල උපසිරැසි ලබා දෙන පාලමයි. v1 හි තිබූ
-මාරාන්තික දෝෂය (ExoPlayer එකට `.srt` ලැබුණේ HTTP 404 ලෙස) මෙයින් නිවැරදි කර ඇත: සෑම
-උපසිරැසියක්ම **ඇත්ත HTTP 200 `.srt` URL** එකකින් ලැබේ — Service Worker එකක් කොහේවත් නැහැ.
-
-සත්කාරක ආකාර දෙකක් ඇත; එකක් තෝරන්න. AnantPlay යෙදුම (v2.23.1, `be74df2`) වෙනස් නොකර භාවිත කෙරේ.
+**මුළු සැකසුමම එක් URL එකක් — එක් වරක් paste කිරීමක් පමණයි.** AnantPlay එක කැපගසා (fork) නොවී,
+වෙනස් නොකර, නිල එළිදැක්වීමේ පරිදිම (v2.27.1+) භාවිතා කෙරේ — Android දුරකථන, Android TV, Fire TV,
+Windows සහ Mac සියල්ලටම එකම URL එක.
 
 ---
 
-## ආකාරය A — Cloudflare Worker (නොමිලේ, තත්පර 2ක දෙයක්)
+## ආකාරය A — Cloudflare Worker (නිර්දේශිතයි, නොමිලේ, මිනිත්තු 2ක දෙයක්)
 
 ### 1 · අවශ්‍ය දේ
 - නොමිලේ Cloudflare ගිණුමක් (`*.workers.dev` උප-වසම නොමිලේ).
-- Node 20+ (wrangler 4 සඳහා). ගොබල් install අවශ්‍ය නැහැ — wrangler මේ repo එකේ pinned
+- Node 20+ (wrangler 4 සඳහා). ගෝලීය install අවශ්‍ය නැහැ — wrangler මේ repo එකේ pinned
   devDependency එකකි.
 
 ### 2 · Worker එක deploy කරන්න
 ```bash
 cd anantplay-si-subs-bridge
-npm ci                 # pinned wrangler එක install කරයි (dev පමණි)
+npm ci                 # pinned wrangler එක install වේ (dev පමණි)
 npx wrangler login     # එක් වරක්
-npx wrangler deploy
-```
-මෙපමණයි — **මුලින්ම KV namespace එකක් අවශ්‍ය නැහැ.** KV binding එකක් නැති විට worker උපසිරැසි
-Cloudflare Cache API එකේ (එක් colo එකකට, පැය 24) තබා ගනී, ඒ නිසා නොමිලේ මට්ටමේම වහාම වැඩ කරයි.
 
-**පසුව කිරීම වඩා හොඳයි** (cache එක මැකුණත් උපසිරැසි රැඳේ, colo සියල්ලෙන් කියවිය හැක):
-```bash
-npx wrangler kv namespace create SUBS_KV     # id එකක් print වේ
-```
-`wrangler.toml` හි `[[kv_namespaces]]` block එක uncomment කර එම id එක paste කර නැවත
-`npx wrangler deploy` කරන්න. `SUBS_KV` නැතත් worker crash වන්නේ නැහැ — cache එක භාවිත කරයි.
+# KV (දැන්ම කරන්න — ස්ථිර උපසිරැසි කෑෂ් + රැකෙන රැකියා store), සදාකාලිකව නොමිලේ:
+npx wrangler kv namespace create SUBS_KV   # id එකක් print වේ → wrangler.toml එකට paste කරන්න
 
-පාලම දැන් `https://anantplay-si-subs-bridge.<ඔබේ-වසම>.workers.dev/` හි සජීවීයි.
+# provider එකකට නීතික යතුරු 1 බැගින් (සකසා නැති provider ස්වයංක්‍රීයවම මඟහැරේ):
+npx wrangler secret put AZURE_TRANSLATOR_KEY    # Azure AI Translator F0: මාසික අකුරු මිලියන 2 නොමිලේ (ප්‍රධාන එන්ජිම)
+npx wrangler secret put AZURE_TRANSLATOR_REGION # අවශ්‍ය නම් පමණි (default: global)
+npx wrangler secret put GOOGLE_V3_KEY           # Google Cloud Translation: මාසික අකුරු 500,000 නොමිලේ
+npx wrangler secret put GEMINI_API_KEY           # Gemini නොමිලේ මට්ටම (චිත්‍රපටි-පොලිෂ් LLM)
 
-### 2b · v4.1 — භාෂා 18, දෙ-අදියර සිනමා පිරිපහදුව, සැපයුම්කරු failover
+# මිනිස් උපසිරැසි යතුරු (අවශ්‍ය නම් පමණි — පාලම ඒ නැතිවත් වැඩ කරයි):
+npx wrangler secret put SUBDL_API_KEY
+npx wrangler secret put SUBSOURCE_API_KEY
 
-**මුලින්ම KV bind කරන්න** — එය ස්ථිර පරිවර්තන cache එක සහ නැවත ආරම්භ කළ හැකි polish store එකයි:
+# Whisper (ශ්‍රව්‍යතා චිත්‍රාගාරය) — නැත්නම් එක් ඉල්ලීමකට X-Groq-Key header එකක් යවන්න:
+npx wrangler secret put GROQ_API_KEY
 
-```bash
-npx wrangler kv namespace create SUBS_KV     # id = "…" print වේ
-# එම id එක wrangler.toml හි [[kv_namespaces]] binding = "SUBS_KV" වෙත paste කරන්න
-```
-
-**එක් සැපයුම්කරුවෙකුට එක් නීත්‍යානුකූල key එකක්** (configure නොකළ සැපයුම්කරුවන් ස්වයංක්‍රීයව මඟ හැරේ):
-
-```bash
-npx wrangler secret put AZURE_TRANSLATOR_KEY     # Azure Translator F0 — මසකට අක්ෂර මිලියන 2 නොමිලේ (ප්‍රධාන එන්ජිම)
-npx wrangler secret put AZURE_TRANSLATOR_REGION  # අවශ්‍ය නම් පමණි (default global)
-npx wrangler secret put GOOGLE_V3_KEY            # Google Cloud Translation — මසකට අක්ෂර 500,000 නොමිලේ
-npx wrangler secret put GEMINI_API_KEY           # Gemini නොමිලේ tier — සිනමා polish LLM
-npx wrangler secret put SUBDL_API_KEY            # අවශ්‍ය නම් පමණි (මිනිස් උපසිරැසි සැපයුම්කරු)
 npx wrangler deploy
 ```
 
-**translate-pa (අමතර වේගවත් කරන්නා) — default ලෙස OFF** (ලේඛනගත නොකළ Google endpoint එකකි; එය
-වැසී ගියත් විනාඩි 10 circuit breaker එක හරස් කර chain එක ඊළඟ සැපයුම්කරුට මාරු වේ):
+Workers-AI Whisper (බාහිර යතුරක් නැති): `wrangler.toml` එකේ `[ai]` block එක uncomment කර නැවත
+deploy කරන්න. KV නැතිවත් worker crash වන්නේ නැහැ — `/health` එකේ `status: "degraded"` +
+`storageWarn` එකෙන් නිවැරදි fix එකම කියවේ.
 
+### 3 · එක් URL එක AnantPlay එකට paste කරන්න (v2.27.1+)
+1. `https://<your-worker>/` dashboard එක විවෘත කරන්න — **Tab 1** එකේ එක් tap එකක **Copy** බොත්තම තියෙනවා.
+2. AnantPlay → **Settings → Player → Subtitle addon** → `https://<your-worker>/manifest.json`
+   paste කරන්න → OK. (AnantPlay එකම `/manifest.json` අනුලකුණ ඉවත් කරගනී — full URL එක paste
+   කිරීම තමයි නිවැරදි ක්‍රමය.)
+3. **Settings → Subtitles** → **Auto subtitles** → **Sinhala (සිංහල)** හෝ **Tamil (தமிழ்)** තෝරන්න.
+4. ඕනෑම චිත්‍රපටියක් විවෘත කරන්න. මිනිස් උපසිරැසි (PirateLK, Zoom, Baiscope, SubZ,
+   OpenSubtitles, TheSubtitleDB) පළමුව ලැබෙනවා; නැත්නම් ස්වයංක්‍රීය පරිවර්තනයක් ලැබෙනවා —
+   ඉංග්‍රීසි පළමුව; ඉංග්‍රීසිවත් නැත්නම් හින්දි / අනෙක් ලංකා භාෂාව / ස්පාඤ්ඤ / ප්‍රංශ /
+   කොරියානු / ජපන් සිට කෙළින්ම පරිවර්තනය. Cold cache එකකදී තත්පර 10–25ක් "translating…"
+   පෙනෙනවා, ඊට පස්සේ උපසිරැසි පැමිණෙනවා. ඉන් පසුහරි: මිලි තත්පර 50ට අඩුවෙන් — සදාකාලිකවම.
+
+**අමතර — ශ්‍රී ලංකා TV (අවශ්‍ය නම්):** Settings → Sources → **Add an index by link** →
+- `https://raw.githubusercontent.com/dictationb1/srilanka-anantplay/main/index.json`
+  (ශ්‍රී ලංකා TV සහ Sites දර්ශකය — category/language නාලිකා playlists + නිල live අඩවි), හෝ
+- `https://<your-worker>/index.json` (**Bridge ඒකාබද්ධ දර්ශකය** — bridge මූලාශ්‍ර **සහ** එම
+  ශ්‍රී ලංකා TV මූලාශ්‍ර එකම link එකකින්).
+
+දෙකම v2.27.1 හි දැඩි වලංගුකරණයට (#38) ගැලපේ. Tab 1 එකේ URL තුනටම 1-tap Copy බොත්තම් ඇත.
+
+### 4 · තත්පර 30කින් පරීක්ෂා කරන්න
 ```bash
-npx wrangler secret put TRANSLATE_PA_KEY    # හෝ TRANSLATE_PA_KEY_HEAD / TRANSLATE_PA_KEY_TAIL vars
-# wrangler.toml → [vars] ENABLE_TRANSLATE_PA = "true"   ඉන්පසු: npx wrangler deploy
+curl -s https://<your-worker>/manifest.json                     # Stremio v3 manifest
+curl -s https://<your-worker>/subtitles/movie/tt0468569.json    # AnantPlay එකට ලැබෙන ශ්‍රේණිගත ලැයිස්තුව
+curl -s https://<your-worker>/health | head -c 300              # ok · storage: kv · sources 9
 ```
 
-**වෙනත් භාෂාවක් ඉල්ලන්න**: සෑම endpoint එකක්ම `?lang=` (`si ta hi en es fr ja ko zh-CN ar ur de ru pt
-th id tr vi`) සහ `?register=auto|spoken|formal` ගනී (`auto` — ප්‍රභේදය අනුව; Epic/History/War → formal).
-`si` සඳහා පැරණි v4 job id ආකෘතියම රැඳේ, එබැවින් පවතින installs වෙනසක් නැතිව වැඩ කරයි.
-
-**දෙ-අදියර බෙදාහැරීම**: මූලික NMT `.srt` එක වහාම play කළ හැක (`X-Sub-Quality: base-nmt`,
-`X-Polish-Status: pending`); ඉන්පසු සිනමා polish එක **එකම** `/sub/<token>.srt` token එක තුළම
-උපසිරැසිය ප්‍රතිස්ථාපනය කරයි (`X-Polish-Status: done`). Polish එක අසාර්ථක වුවත් publish වූ මූලික
-ගොනුවට හානියක් නැහැ — එය `base-nmt` ලෙසම රැඳී, ධාවකය දිගටම වැඩ කරයි.
-
-**KV නැත්නම්?** Crash වන්නේ නැහැ: `/health` එක `status: "degraded"` ලෙසත්, `/api/status` එක
-`wrangler kv namespace create SUBS_KV` යන නිවැරදි විසඳුම නම් කරන `storageWarn` එකක් සමඟත් පිළිතුරු දෙයි.
-
-### 3 · තත්පර 30කින් පරීක්ෂා කරන්න
-```bash
-curl -s https://<worker>/index.json | head -c 400     # sites + deeplinks (live host, YOUR-HOST නැහැ)
-curl -s https://<worker>/deeplinks.json               # යතුර = ඔබේ hostname (flat object නොවේ)
-curl -s -X POST https://<worker>/api/publish-srt -H 'Content-Type: application/json' \
-     -d '{"text":"1\n00:00:01,000 --> 00:00:02,000\nආයුබෝවන්\n"}'
-curl -sI https://<worker>/sub/<token>.srt             # HTTP 200 · application/x-subrip; charset=utf-8
-```
-
-### 4 · AnantPlay එකට ලියාපදිංචි කරන්න (මූලාශ්‍ර දෙකම — tap 2ක්)
-AnantPlay → **Settings → Sources → Add an index by link** → `https://<worker>/index.json` paste කරන්න.
-
-Index එකේ මූලාශ්‍ර **දෙකක්** ලැයිස්තු වේ; දෙකටම **Add** කරන්න:
-| මූලාශ්‍රය | වර්ගය | ඇයි |
-| --- | --- | --- |
-| Sinhala Subtitle Bridge | `sites` | පාලම **More** පේළියේ පෙන්වයි — එතැනින් විවෘත කළ හැක |
-| Sinhala Subtitle Bridge (deeplinks) | `deeplinks` | Title Link එකකින් පාලම පෙර-පිරවූ ලෙස විවෘත වේ (`{tmdb}`/`{imdb}`/`{season}`/`{episode}`) |
-
-AnantPlay මූලාශ්‍ර ස්වයංක්‍රීයව add නොකරයි (යෙදුමේ නිර්මාණය එසේය) — ඒ නිසා tap දෙක අවශ්‍යයි.
-
-### 5 · බලන්න
-1. AnantPlay Movies/TV **Title Links** වලින් පාලම තෝරන්න — චිත්‍රපටිය/කථාංගය ස්වයංක්‍රීයව පිරේ,
-   සිංහල සෙවීම ද ලියා නැතිවම ආරම්භ වේ. (**More** පේළියෙන් කෙලින්ම ආවත් IMDb id එකක් දිය හැක.)
-2. උපසිරැසියක් තෝරන්න (OpenSubtitles / SubDL — ඔබේ key එකෙන් / piratelk hint), නැත්නම් ඉංග්‍රීසි
-   එකක් ඔබේ නොමිලේ Gemini key එකෙන් සිංහලට පරිවර්තනය කරන්න, නැත්නම් Baiscope/Zoom වලින් බාගත
-   කළ `.srt`/`.zip` එක upload කරන්න.
-3. පාලම **ඇත්ත `.srt` URL** එක පෙන්වයි — එය එක් වරක් fetch කරයි (Sniffer එකට පෙනෙන්න).
-4. වීඩියෝ ධාරාව අතහැර දෙන්න: `.m3u8`/`.mp4` URL එකක් කෙලින්ම (පළමුව **Mux public HLS demo**
-   බොත්තම — තත්පර 1ක පරීක්ෂාව), නැත්නම් ඔබේම embed player template එකක් (Mode 2), නැත්නම්
-   පහත upstream patch එක යෙදූ නම් "📁 Open local .srt…".
-5. AnantPlay native player එක වීඩියෝව + සිංහල උපසිරැසිය ඇත්ත track එකක් ලෙස වාදනය කරයි.
-
-### Keys සහ පෞද්ගලිකත්වය
-- Gemini key එක සහ අවශ්‍ය නම් SubDL key එක **එම WebView එකේ `localStorage` තුළ පමණක්** රැඳේ.
-  මේ repo එකේ hardcode නොවේ, log නොවේ; Gemini endpoint එකට (හෝ SubDL සෙවීමට backend එකට) පමණක් යයි.
-- Gemini model එක default `gemini-flash-latest`; *Gemini model* කොටසින් වෙනස් කළ හැක
-  (උදා: `gemini-2.5-flash`).
-- යෙදුමේ browser data clear කළොත් keys මැකේ.
+### 5 · Dashboard එකේ tabs හතර
+| Tab | කාර්යය |
+| --- | --- |
+| **1 · සැකසුම** | **URL තුනම** එක් tap එකකින් copy (Subtitle Addon · ශ්‍රී ලංකා TV & Sites දර්ශකය · Bridge ඒකාබද්ධ දර්ශකය), live තත්ත්වය, මූලාශ්‍ර ශ්‍රේණිය |
+| **2 · පෙර-පරිවර්තනය** | නමෙන්/IMDb එකෙන් සොයා චිත්‍රපටිය විවෘත කිරීමට **පෙර** සිංහල + දෙමළ ස්ථිර කෑෂ් එකට පරිවර්තනය |
+| **3 · Whisper** | clip/track එකක් (MB 10 දක්වා) upload කර කාලගත වූ `.srt` එකක් + සිංහල/දෙමළ පරිවර්තනය; IMDb id එකක් දුන්නොත් **හැම AnantPlay user කෙනෙකුටම** එය ලැබේ |
+| **4 · ගැටලු විසඳුම සහ වාර්තාව** | `/api/diag` වෙතින් live bridge/provider තත්ත්වය (circuit breakers), මූලාශ්‍ර 9ක අවසන් තත්ත්වය + සීමිත 25-event දෝෂ ලොගය; **1-Tap රෝගනිර්ණය** (ඕනෑම නමක් / IMDb id / නාලිකාවක් + තිරයේ පෙනුණු දෝෂය, උදා: `HTTP 451`); **1-tap Copy Troubleshooting Report** — යතුරු/tokens/IP කිසිවක් නැති පෞද්ගලිකත්වය-රැකූ Markdown වාර්තාවක්, [නිල AnantPlay GitHub issue](https://github.com/AnantPlay/android/issues) එකකට කෙළින්ම paste කළ හැක |
 
 ---
 
-## ආකාරය B — LAN / Termux (වලාකුල් නැහැ, විධානය 1කින්)
+## ආකාරය B — LAN / Termux (cloud එකක් නැතුව, විධානයකින්)
 
-AnantPlay cleartext HTTP වලට ඉඩ දෙයි (`AndroidManifest.xml:19`), ඒ නිසා එකම Wi-Fi එකේ
-දුරකථන/PC එකකින් කෙලින්ම වැඩ කරයි:
+එකම Wi-Fi එකේ දුරකථනයකින්/PC එකකින් කෙළින්ම වැඩ කරයි (මිනිස් උපසිරැසි + Groq ශ්‍රව්‍යතාව —
+ස්වයංක්‍රීය පරිවර්තනය Worker එකේ පමණි):
 
 ```bash
-cd anantplay-si-subs-bridge
+cd anantplay-sinhala-bridge
 python3 local-server/server.py          # 0.0.0.0:8765 — LAN URL එක print වේ
-# උදා: SiBridge local server → http://192.168.1.20:8765/  (LAN) · http://127.0.0.1:8765/
-```
-Python standard library පමණි — `pip install` අවශ්‍ය නැහැ. Termux: `pkg install python` කර එම
-විධානයම (දිගු සැසි සඳහා `termux-wake-lock`). Windows: `python local-server\server.py`.
-
-විකල්ප: `--port 8765`, `--host 0.0.0.0` (default) හෝ `--host 127.0.0.1` (මේ උපාංගයට පමණි).
-
-AnantPlay එකට ලියාපදිංචි කරන්න: `http://<LAN-IP>:8765/index.json` (මූලාශ්‍ර දෙකම add කරන්න).
-අනෙක් සියල්ල එකසේමයි — API මාර්ග, ඇත්ත `/sub/<token>.srt` (පැය 24 TTL, SHA-256 dedupe), පාලම UI.
-උපසිරැසි ගබඩාව `local-server/subs/` — කැමති වෙලාවක delete කර නැවත පටන් ගන්න.
-
-> සටහන: LAN සේවාදායකයෙන් OpenSubtitles/SubDL සෙවීමට අන්තර්ජාලය අවශ්‍යයි; පරිවර්තනයට ඔබේ Gemini
-> key එක ඕනෑමය. අන්තර්ජාලය නැති විටත් upload ආකාරය වැඩ කරයි.
-
----
-
-## ආරක්ෂණ ආකෘතිය (ආකාර දෙකටම)
-
-- **`/api/fetch-sub` විවෘත proxy එකක් නොවේ.** එය බාගත කරන්නේ allowlist එකේ ඇති
-  `opensubtitles.org`, `opensubtitles.com`, `subdl.com`, `subdl.org`, `piratelk.com` (සහ ඒවායේ
-  උප-වසම්) වලින් පමණි. HTTPS නොවන scheme, URL තුළ credentials, 443/80 නොවන port, IP literal,
-  loopback / RFC1918 / CGNAT / link-local (169.254.169.254) / `.local` / `.internal` සියල්ල
-  ප්‍රතික්ෂේප වේ; **සෑම redirect පියවරක්ම නැවත පරීක්ෂා කෙරේ.** ඔබේම mirror එකක් නම්
-  `wrangler.toml` හි `ALLOWED_SUB_HOSTS` (`[vars]`) හෝ Python සේවාදායකයේ
-  `SI_BRIDGE_ALLOWED_HOSTS` පරිසර විචල්‍යයෙන් එකතු කරන්න.
-- **Zip/gzip bomb 5 MB ට වඩා විස්තාරණය විය නොහැක** — declared සහ actual uncompressed ප්‍රමාණය දෙකම
-  සීමා වේ; `..`, absolute path, `C:\` සහිත archive entries නොසලකා හරී.
-- **Upload 2 MB** උපසිරැසි පෙළට සීමාය (HTTP 413), සහ `/sub/<token>.srt` මාර්ගය දැඩි 16-hex
-  token එකකට පමණක් ගැලපේ — අත්තනෝමතික storage keys වෙත ළඟා විය නොහැක.
-- පාලම UI සියලු පිටත metadata `textContent` එකෙන් render කරයි (`innerHTML` නැහැ).
-
----
-
-## අභ්‍යාස ලේඛන (upstream patches — AnantPlay දායකයන්ට පමණි)
-
-`pr-patch/` තුළ `be74df2` ට එරෙහි patch දෙකක් (අද පිරිසිදු clone එකක `git apply --check` ✅,
-වෙන වෙනම සහ එකට):
-
-- **01-subdl-provider.patch** — SubDL සැපයුම්කරු (Settings key + OpenSubtitles ප්‍රතිඵලවලට එකතු වීම +
-  `test/SubDlTest.java`).
-- **02-local-srt-picker.patch** — ධාවකයේ උපසිරැසි මෙනුවට "📁 Open local .srt…" (`ACTION_OPEN_DOCUMENT`).
-
-```bash
-git clone https://github.com/AnantPlay/android && cd android
-git apply --check /path/to/pr-patch/01-subdl-provider.patch     # ✅
-git apply /path/to/pr-patch/01-subdl-provider.patch
-git apply /path/to/pr-patch/02-local-srt-picker.patch
 ```
 
-ඒවා අභ්‍යාස මිස අනිවාර්ය නොවේ: පාලම නිකුත් කළ APK එකෙන්ම වැඩ කරයි.
+AnantPlay එකේ: **Settings → Player → Subtitle addon** → `http://<LAN-IP>:8765/manifest.json`
+(+ **Auto subtitles = Sinhala/Tamil**). එකම manifest, එකම මිනිස්-උපසිරැසි ලැයිස්තුව, එකම
+delivery එක — ස්වයංක්‍රීය-පරිවර්තන entries වලට අවංක **501** පිළිතුරක් (zero-cloud සර්වර් එක
+පරිවර්තනය කරන්නේ නැහැ; ඒ සඳහා Worker එක deploy කරන්න). Groq ශ්‍රව්‍යතාව ඔබගේම `X-Groq-Key`
+එකෙන් ලබාගත හැකියි.
 
 ---
 
 ## ගැටලු නිරාකරණය
 
-| රෝග ලක්ෂණය | ප්‍රතිකාරය |
+| රූපය | තේරුම / fix එක |
 | --- | --- |
-| `/health` එක `status: "degraded"` කියයි | `SUBS_KV` bind කර නැහැ — නිවැරදි විසඳුම `/api/status` හි `storageWarn` තුළ ඇත. `npx wrangler kv namespace create SUBS_KV` ධාවනය කර id එක `wrangler.toml` වෙත paste කර නැවත deploy කරන්න. |
-| `X-Polish-Status: pending` / `failed` | මූලික NMT උපසිරැසිය සම්පූර්ණයි, play කළ හැක. සිනමා polish පමණක් රැඳී ඇත (නැවත ආරම්භ කළ හැක) හෝ LLM key/quota මදි. `GEMINI_API_KEY` (හෝ `[ai]` Workers AI binding) පරීක්ෂා කරන්න. |
-| භාෂාවක් `si` job එකට වැටෙනවා | `?lang=` අගය registry codes 18න් එකක් විය යුතුය (`zh-CN`, `zh` නොවේ); නොදන්නා code එකක් හිතාමතාම සිංහල/v4 හැසිරීමට වැටේ. |
-| `/api/*` "no storage" කියයි | KV bind කරන්න (`npx wrangler kv namespace create SUBS_KV`) හෝ Cache API ඇති zone එකකට deploy කරන්න. `workers.dev` deploy එකට cache ඇත — මෙය දකින්නේ විශේෂ අවස්ථාවකදීය |
-| උපසිරැසි ගැලපෙන්නේ නැහැ | ධාරාව අතහැර දෙන්නට කලින් පාලමේ **URL එක fetch කරන්න** බොත්තම ඔබන්න (Sniffer එකට ඇත්ත request එක පෙනෙන්න) |
-| "upstream host not allowlisted" | එම මූලාශ්‍රය සහාය දක්වන ලැයිස්තුවේ නැහැ; `.srt` එක බාගත කර Upload කරන්න, නැත්නම් `ALLOWED_SUB_HOSTS` වලින් host එක එකතු කරන්න |
-| සිංහල අකුරු කැඩිලා පේනවා | පයිප්ලයිනය BOM-නැති UTF-8 ගබඩා කරයි; ප්‍රභවය legacy encoding එකක නම් UTF-8 ලෙස නැවත save කර upload කරන්න |
-| Gemini batch නතර වෙනවා | නොමිලේ මට්ටමේ rate limit — මිනිත්තුවක් රැඳී සිටින්න. Cue ගණන හෝ timestamp වෙනස් කරන batch එකක් එක් වරක් නැවත උත්සාහ කර, පසුව වැරදි ලෙස publish නොකර නවතී |
-| LAN එක හමු නොවේ | එකම Wi-Fi ද බලන්න; දුරකථනයේ "private address" (Wi-Fi) සැකසුම clients හුදෙකලා කරන්නේ ද බලන්න |
+| අලුත් චිත්‍රපටියක "subtitles failed" එක් වරක් | Cold-cache පරිවර්තනය AnantPlay හි තත්පර ~35 budget එක ඉක්මවුණා. නැවත විවෘත කරන්න — රැකියාව background එකේ නිමවෙනවා; අමතර retry patch එක (`pr-patch/02`) budget එක තත්පර ~80 දක්වා පුළුල් කරනවා. |
+| `/health` → `status: "degraded"` | `SUBS_KV` bind වෙලා නැහැ — `npx wrangler kv namespace create SUBS_KV` → id එක `wrangler.toml` එකට → නැවත deploy. |
+| `/api/status` → chain `[]` | provider කෙනෙක් configure කරලා නැහැ — යතුරු 1ක් දාන්න (`AZURE_TRANSLATOR_KEY` ප්‍රධාන එන්ජිමයි). |
+| චිත්‍රපටියක auto entry එකක් නැහැ | කිසිම භාෂාවක මූලාශ්‍රයක් නැති බව ස්ථිරවම ඔප්පු වුණා (`no-source`). Whisper චිත්‍රාගාරය (Tab 3) එක්කද චිත්‍රපටියේ IMDb id එක දීලා උපසිරැසි හදන්න. |
+| පරණ TV එකක දෙමළ අකුරු box වගේ | device එකේ දෙමළ font එකක් නැහැ — AnantPlay වෙත optional `pr-patch/01-noto-sans-tamil-font.patch` එක යවන්න. |
+
+---
+
+## ඔබම සත්‍යාපනය කරන්න
+```bash
+node tests/run-all.js                                                 # 309 PASS / 0 FAIL
+python3 -m unittest discover -s tests -p 'local_server_test.py' -v   # 26 OK
+node lab/verify_worker_v5_e2e.mjs                                     # 44/44 (real workerd)
+```
+
+වැඩි විස්තර: [docs/SETUP-EN.md](SETUP-EN.md) (English) · [docs/RELEASE_REPORT_v5.0.md](RELEASE_REPORT_v5.0.md)

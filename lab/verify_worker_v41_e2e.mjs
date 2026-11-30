@@ -162,6 +162,18 @@ const EN_SRT = Array.from({ length: N }, (_, i) => {
 function mockOs(port) {
   const srv = createServer((req, res) => {
     const path = String(req.url || '');
+    // v5 fleet hermeticity: the Lankan robots answer keeps those legs off, and
+    // TheSubtitleDB mirror answers an empty items list
+    if (path === '/robots.txt') {
+      res.writeHead(200, { 'Content-Type': 'text/plain' });
+      res.end('User-agent: *\nDisallow: /');
+      return;
+    }
+    if (path.startsWith('/v1/by-imdb/')) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ subtitles: { items: [] } }));
+      return;
+    }
     if (path.startsWith('/search/')) {
       if (/sublanguageid-(sin|tam|jpn|ara)/.test(path)) { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end('[]'); return; }
       if (/sublanguageid-eng/.test(path) && /imdbid-0?1234567/.test(path)) {
@@ -264,6 +276,11 @@ async function main() {
       GEMINI_API_KEY: 'lab-gemini-key',
       GEMINI_API_BASE: 'http://127.0.0.1:' + PORT_GEMINI,
       OS_REST_BASE: 'http://127.0.0.1:8899',
+      TSDB_BASE: 'http://127.0.0.1:8899',
+      PIRATELK_BASE: 'http://127.0.0.1:8899',
+      ZOOMLK_BASE: 'http://127.0.0.1:8899',
+      BAISCOPE_BASE: 'http://127.0.0.1:8899',
+      SUBZ_BASE: 'http://127.0.0.1:8899',
       STREMIO_OS_BASE: 'http://127.0.0.1:8899',
       CINEMETA_BASE: 'http://127.0.0.1:8899',
       ALLOWED_SUB_HOSTS: '127.0.0.1',
@@ -278,7 +295,7 @@ async function main() {
     // ── A. health + status: registry, per-language chains, pa state ──────
     console.log('\n── A. /health + /api/status (v4.1 multi-language state) ──');
     const health = await (await fetch(base + '/health')).json();
-    check('health: ok with KV, version 4.1.0', health.ok === true && health.version === '4.1.0', JSON.stringify(health).slice(0, 100));
+    check('health: ok with KV, pipeline version 5.x', health.ok === true && /^5\./.test(health.version), JSON.stringify(health).slice(0, 100));
     check('health: languages registry 18 + default si', health.languages && health.languages.count === 18 && health.languages.default === 'si');
     check('health: chainSi starts with pa (Layer 1 live)', Array.isArray(health.chainSi) && health.chainSi[0] === 'pa', JSON.stringify(health.chainSi));
     check('health: translatePa=enabled (env-gated)', health.translatePa === 'enabled');

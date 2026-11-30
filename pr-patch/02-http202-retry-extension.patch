@@ -1,0 +1,19 @@
+diff --git a/src/me/champdev/weblock/PlayerActivity.java b/src/me/champdev/weblock/PlayerActivity.java
+index 4028b03..ef98430 100644
+--- a/src/me/champdev/weblock/PlayerActivity.java
++++ b/src/me/champdev/weblock/PlayerActivity.java
+@@ -2476,9 +2476,12 @@ public class PlayerActivity extends Activity {
+             } catch (SubFetch.RetryLaterException pending) {
+                 runOnUiThread(() -> {
+                     if (!currentSubtitleRequest(request)) return;
+-                    if (attempt < 2) {
++                    // a subtitle addon that is still translating answers 202; three retries
++                    // (10 s, 25 s, 45 s: the total ~80 s budget) give a large cold-cache
++                    // translation room to finish instead of showing "subtitles failed"
++                    if (attempt < 3) {
+                         say(App.t(R.string.player_subs_translating));
+-                        App.main.postDelayed(() -> fetchSubtitle(sub, request, attempt + 1), attempt == 0 ? 10000L : 25000L);
++                        App.main.postDelayed(() -> fetchSubtitle(sub, request, attempt + 1), attempt == 0 ? 10000L : attempt == 1 ? 25000L : 45000L);
+                     } else say(App.t(R.string.player_subs_failed));
+                 });
+             } catch (java.io.IOException failed) {

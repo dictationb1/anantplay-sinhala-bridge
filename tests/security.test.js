@@ -243,7 +243,7 @@ function kvMock() {
   const appJsRaw = readFileSync(join(ROOT, 'bridge-ui/public/app.js'), 'utf8');
   // strip comments so documentation that *names* innerHTML does not trip the scanner
   const appJs = appJsRaw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/^\s*\/\/.*$/gm, '');
-  check('app.js uses no innerHTML/outerHTML/document.write', !/innerHTML|outerHTML|document\.write/.test(appJs));
+  check('app.js uses no innerHTML/outerHTML/insertAdjacentHTML/document.write', !/innerHTML|outerHTML|insertAdjacentHTML|document\.write/.test(appJs));
   check('app.js renders API metadata with textContent', /textContent/.test(appJs));
   check('app.js never console.logs the API keys', !/console\.(log|info|warn|error)/.test(appJs));
   check('app.js has no hardcoded API key (AIza…)', !/AIza[0-9A-Za-z_\-]{20,}/.test(appJs));
@@ -281,6 +281,37 @@ function kvMock() {
     try { await fetchUpstreamSub(u, { extraHosts: [] }); } catch (e) { implicit++; }
   }
   check('fetchUpstreamSub: loopback is never fetched implicitly (operator opt-in required)', implicit === 3, implicit);
+}
+
+// ── 6c. v5.1 zero-trust hardening statics (Trap #4) ─────────────────────────
+{
+  // every outbound search/page fetch in the fleet validates every redirect hop
+  const sourcesJs = readFileSync(join(ROOT, 'worker/src/sources.js'), 'utf8');
+  check('sources.js: zero redirect:follow (every hop re-validated by fetchPinnedPage)', !/redirect:\s*'follow'/.test(sourcesJs));
+  check('sources.js: HTML/JSON bodies read through the 5 MB cap (readPageText)', /readPageText/.test(sourcesJs) && !/await res\.text\(\)/.test(sourcesJs));
+  const libJs = readFileSync(join(ROOT, 'worker/src/lib.js'), 'utf8');
+  check('lib.js: zero redirect:follow search legs', !/redirect:\s*'follow'/.test(libJs));
+
+  // zero hardcoded provider keys anywhere in the shipped code (AIza…, gsk_…)
+  const shipped = ['worker/src/index.js', 'worker/src/lib.js', 'worker/src/sources.js', 'worker/src/pipeline.js',
+    'worker/src/providers.js', 'worker/src/transcribe.js', 'worker/src/diag.js', 'worker/src/ring.js',
+    'worker/src/cinema.js', 'worker/src/languages.js', 'bridge-ui/public/app.js', 'local-server/server.py', 'wrangler.toml'];
+  const keyRe = /AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}/;
+  const leakedKeys = shipped.filter((f) => keyRe.test(readFileSync(join(ROOT, f), 'utf8')));
+  check('zero hardcoded AIza…/gsk_… key literals in any shipped file', leakedKeys.length === 0, leakedKeys.join(','));
+
+  // wrangler.toml: no UNCOMMENTED *_KEY = "literal" assignment (secrets are env-only)
+  const wrangler = readFileSync(join(ROOT, 'wrangler.toml'), 'utf8');
+  const uncommentedKeyAssign = wrangler.split('\n').some((l) => /^\s*[^#\s].*_KEY(_HEAD|_TAIL)?\s*=\s*"[^"]{8,}"/.test(l));
+  check('wrangler.toml: zero uncommented key literals', !uncommentedKeyAssign);
+
+  // the live production SUBS_KV binding survived the v5 merge (Trap #1)
+  check('wrangler.toml: the live SUBS_KV namespace id is preserved',
+    /\[\[kv_namespaces\]\]\s*\nbinding = "SUBS_KV"\s*\nid = "bced026adaee4ddaa641a033a2ddb552"/.test(wrangler));
+
+  // the diag ring is bounded + the scrubber exists (unit depth in diag.test.js)
+  const ringJs = readFileSync(join(ROOT, 'worker/src/ring.js'), 'utf8');
+  check('ring.js: hard 25-event cap enforced on every push', /RING_CAP = 25/.test(ringJs) && /while \(ring\.length > RING_CAP\) ring\.shift\(\)/.test(ringJs));
 }
 
 // ── 7. token / content-type contract quotes the audit requirements ─────────

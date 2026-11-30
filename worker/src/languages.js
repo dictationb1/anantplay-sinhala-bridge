@@ -37,6 +37,17 @@ const DEFAULT_LANG = 'si';
 /** the 8 first-class chips on the player + "+ More" opens the full list */
 const CHIP_LANGS = ['si', 'ta', 'hi', 'en', 'es', 'ja', 'ko', 'ar'];
 
+/** v5 MULTI-LANGUAGE PIVOT (the "No English Subtitles Found" fix): when no
+ * human subtitle exists in the target language AND no English file exists
+ * anywhere (OpenSubtitles, Stremio addon, TheSubtitleDB incl. Whisper-ai
+ * transcribed, SubDL, Subsource), the pipeline pivots through the best
+ * available source language in THIS order (target itself excluded). */
+const PIVOT_ORDER = ['en', 'hi', 'si', 'ta', 'es', 'fr', 'ko', 'ja'];
+function pivotCandidatesFor(target) {
+  const t = isKnownLang(target) ? String(target) : DEFAULT_LANG;
+  return PIVOT_ORDER.filter((l) => l !== t);
+}
+
 function langOf(code) {
   const c = String(code || '').trim();
   return LANGUAGES[c] || null;
@@ -53,4 +64,4 @@ function scriptReOf(code) { const l = langOf(code); return l ? (SCRIPT_RES[l.scr
 /** max subtitle chars/line for the validator's length hygiene */
 function maxCharsOf(code) { const l = langOf(code || DEFAULT_LANG); return l ? l.maxChars : 42; }
 
-export { LANGUAGES, DEFAULT_LANG, CHIP_LANGS, langOf, isKnownLang, isRtl, scriptReOf, maxCharsOf, SCRIPT_RES };
+export { LANGUAGES, DEFAULT_LANG, CHIP_LANGS, PIVOT_ORDER, pivotCandidatesFor, langOf, isKnownLang, isRtl, scriptReOf, maxCharsOf, SCRIPT_RES };

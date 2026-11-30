@@ -3,32 +3,77 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>සිංහල උපසිරැසි පාලම · Sinhala Subtitle Bridge v3</title>
+<title>සිංහල · தமிழ் උපසිරැසි පාලම · AnantPlay Subtitle Bridge v5</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
 <header>
-  <h1>සිංහල උපසිරැසි පාලම</h1>
-  <p class="sub">Sinhala Subtitle Bridge v3 — the zero-fork engine behind the AnantPlay SI Companion</p>
+  <h1>සිංහල · தமிழ் උපසිරැසි පාලම</h1>
+  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5 — one URL, every device, Official AnantPlay unmodified</p>
   <nav id="tabs" aria-label="sections">
-    <button id="tabStatus" class="tab active" type="button">තත්ත්වය · Status</button>
-    <button id="tabManual" class="tab" type="button">අතින් · Manual / Emergency</button>
+    <button id="tabSetup" class="tab active" type="button">1 · සැකසුම · Setup</button>
+    <button id="tabPre" class="tab" type="button">2 · පෙර-පරිවර්තනය · Pre-translate</button>
+    <button id="tabWhisper" class="tab" type="button">3 · Whisper · ශ්‍රව්‍යතා</button>
+    <button id="tabDiag" class="tab" type="button">4 · දෝෂ සොයන්න · Troubleshoot &amp; Report</button>
   </nav>
 </header>
 
-<!-- ── Tab 1: Status & Secret Verification ─────────────────────────────── -->
-<main id="statusPane" class="pane">
+<!-- ── Tab 1: the 2-minute Official AnantPlay (v2.27.1+) setup ─────────── -->
+<main id="setupPane" class="pane">
   <section class="card">
-    <h2>Worker තත්ත්වය · Worker status</h2>
+    <h2>2 මිනිත්තුවක සැකසුම · 2-minute setup (Official AnantPlay v2.27.1+)</h2>
+    <ol class="steps">
+      <li><b>Settings → Player → Subtitle addon</b> — paste the <b>Addon URL</b> below (1-tap copy).</li>
+      <li><b>Settings → Subtitles → Auto subtitles</b>: pick <b>Sinhala</b> (සිංහල) or <b>Tamil</b> (தமிழ்).</li>
+      <li>Play any movie. සිංහල / தமிழ் උපසිරැසි ස්වයංක්‍රීයවම පැමිණේ — Android Phone, Android TV, Fire TV, Windows සහ Mac.</li>
+    </ol>
+    <div class="copyRow">
+      <input id="addonUrl" readonly aria-label="Addon URL">
+      <button id="btnCopyAddon" class="primary" type="button">පිටපත් · Copy</button>
+    </div>
+    <p class="hint">This ONE URL is the whole setup — the addon protocol AnantPlay itself asks for
+      (<code>/manifest.json</code>). AnantPlay strips the suffix automatically (Subs.java). Future official
+      AnantPlay updates stay compatible: the bridge speaks the standard Stremio subtitle-addon contract.</p>
+    <div class="copyRow">
+      <input id="slIndexUrl" readonly aria-label="Sri Lanka TV and Sites index URL">
+      <button id="btnCopySlIndex" class="primary" type="button">පිටපත් · Copy</button>
+    </div>
+    <p class="hint"><b>Sri Lanka TV &amp; Sites Index</b> — <b>Settings → Sources → Add index by link</b>:
+      Sri Lankan TV channels (category + language playlists) and the official broadcaster live sites
+      (<code>dictationb1/srilanka-anantplay</code>).</p>
+    <div class="copyRow">
+      <input id="indexUrl" readonly aria-label="Bridge combined index URL">
+      <button id="btnCopyIndex" class="primary" type="button">පිටපත් · Copy</button>
+    </div>
+    <p class="hint"><b>Bridge Combined Index</b> — one link with BOTH the subtitle bridge sources AND the
+      Sri Lanka TV playlists + live sites (<code>/index.json</code> — validated against AnantPlay
+      v2.27.1's strict <i>Add an index by link</i> checks, issue #38).</p>
+    <p id="setupMsg" class="msg" role="status"></p>
+  </section>
+
+  <section class="card">
+    <h2>තත්ත්වය · Live status</h2>
     <dl id="statusList" class="kv"></dl>
     <p id="statusMsg" class="msg" role="status"></p>
   </section>
 
   <section class="card">
-    <h2>ක්ෂණික පරීක්ෂණය · Quick verification (also proves the Gemini secret works)</h2>
-    <p class="hint">Type any movie or series name — or paste an IMDb id. The worker resolves it (Cinemeta),
-      looks for human Sinhala subs first, and only then starts a Gemini Flash EN→SI translation.
-      The Companion app does all of this by itself; this box just proves the backend is alive.</p>
+    <h2>මූලාශ්‍ර · The human-subtitle fleet (one URL, every source)</h2>
+    <p class="hint">Ranked order inside Sinhala/Tamil: <b>PirateLK → Zoom → Baiscope → SubZ</b> (Sri Lankan
+      human) → <b>OpenSubtitles → TheSubtitleDB</b> (global human, incl. Whisper-ai transcribed) →
+      <b>SubDL / Subsource</b> (your own key) → <b>auto-translation</b> (English first, then a
+      Hindi/Tamil/Spanish/French/Korean/Japanese pivot when no English exists anywhere).</p>
+    <ul id="fleetList" class="list"></ul>
+  </section>
+</main>
+
+<!-- ── Tab 2: instant pre-translate & search ─────────────────────────── -->
+<main id="prePane" class="pane" hidden>
+  <section class="card">
+    <h2>චිත්‍රපටිය පෙරමග් පරිවර්තනය · Pre-warm a movie / series</h2>
+    <p class="hint">Search by title or IMDb id — the bridge resolves it (Cinemeta), then pre-translates
+      Sinhala <b>and</b> Tamil into the permanent cache. When you open the movie in AnantPlay later, the
+      subtitles are already warm (&lt; 50 ms for every user, forever).</p>
     <div class="grid">
       <label>නම / IMDb (Title or IMDb id)
         <input id="qTitle" placeholder="e.g. Clayface  ·  tt34890576" autocomplete="off">
@@ -36,81 +81,125 @@
       <label>වර්ගය (Type)
         <select id="qType">
           <option value="movie" selected>චිත්‍රපටිය (Movie)</option>
-          <option value="tv">ටීවී කථාව (Series)</option>
+          <option value="series">ටීවී කථාව (Series)</option>
         </select>
       </label>
       <label>සමය (Season) <input id="qSeason" type="number" min="1" inputmode="numeric"></label>
       <label>කථාංගය (Episode) <input id="qEpisode" type="number" min="1" inputmode="numeric"></label>
     </div>
     <div class="row">
-      <button id="btnTest" class="primary" type="button">පරීක්ෂා කරන්න · Verify</button>
+      <button id="btnWarm" class="primary" type="button">පෙර-පරිවර්තනය · Pre-translate</button>
+      <button id="btnList" type="button">ලැයිස්තුව · List entries</button>
     </div>
-    <div id="testOut" class="result" hidden>
-      <p id="testTitle" class="line"></p>
-      <div id="testBar" class="bar" hidden><div id="testFill" class="fill"></div></div>
-      <p id="testStatus" class="line" role="status"></p>
-      <ul id="testLinks" class="list"></ul>
+    <div id="warmOut" class="result" hidden>
+      <p id="warmTitle" class="line"></p>
+      <div id="warmBar" class="bar" hidden><div id="warmFill" class="fill"></div></div>
+      <p id="warmStatus" class="line" role="status"></p>
+      <ul id="warmLinks" class="list"></ul>
     </div>
-    <p id="testMsg" class="msg" role="status"></p>
-  </section>
-
-  <section class="card">
-    <h2>Companion යෙදුම · The companion app</h2>
-    <p class="hint">The standalone <code>anantplay-si-companion</code> Android app reads the player of the
-      official, unmodified AnantPlay APK through accessibility, then locks each English cue it shows to
-      the paired Sinhala cue from <code>/api/paired/&lt;jobId&gt;.json</code> — frame-exact, offline after
-      the first fetch, zero typing. Its Worker URL defaults to this origin.</p>
+    <p id="warmMsg" class="msg" role="status"></p>
   </section>
 </main>
 
-<!-- ── Tab 2: Manual / Emergency ────────────────────────────────────────── -->
-<main id="manualPane" class="pane" hidden>
+<!-- ── Tab 3: Whisper audio-to-SRT + manual upload ────────────────────── -->
+<main id="whisperPane" class="pane" hidden>
   <section class="card">
-    <h2>යතුරු · Optional keys (only if the worker secrets are NOT set)</h2>
-    <p class="hint">Prefer the worker secrets (<code>wrangler secret put GEMINI_API_KEY</code> /
-      <code>wrangler secret put SUBDL_API_KEY</code>) — nothing is then typed on any phone. The fields
-      below are the emergency fallback: they are sent as request headers and kept only in this
-      browser's localStorage.</p>
+    <h2>Whisper ශ්‍රව්‍යතා චිත්‍රාගාරය · Audio-to-SRT studio</h2>
+    <p class="hint">A video with <b>zero subtitles anywhere</b>? Upload a clip / audio track (≤ 10 MB per
+      request — split longer audio). The bridge transcribes it with Whisper (Groq
+      <code>whisper-large-v3-turbo</code> with real segment timings, or Cloudflare Workers AI when the
+      <code>[ai]</code> binding is enabled), then auto-translates Sinhala + Tamil. Bind an IMDb id and
+      Official AnantPlay serves it to <b>every user automatically</b>.</p>
     <div class="grid">
-      <label>Gemini API key <input id="optGeminiKey" type="password" placeholder="AIza…" autocomplete="off"></label>
-      <label>Gemini model
-        <input id="optModel" placeholder="gemini-flash-latest" autocomplete="off">
+      <label>IMDb id (optional — binds the result to the movie)
+        <input id="wImdb" placeholder="tt34890576" autocomplete="off">
       </label>
-      <label>SubDL API key <input id="optSubdlKey" type="password" placeholder="optional" autocomplete="off"></label>
+      <label>නම (name) <input id="wName" placeholder="my-clip" autocomplete="off"></label>
     </div>
-    <div class="row"><button id="btnSaveKeys" type="button">සුරකින්න · Save</button></div>
-    <p id="keysMsg" class="msg" role="status"></p>
-  </section>
-
-  <section class="card">
-    <h2>අතින් උපසිරැසි ප්‍රකාශය · Publish a local .srt / .zip / .gz</h2>
-    <p class="hint">Downloaded a Baiscope / Zoom / PirateLK file by hand? Publish it here and give the
-      real <code>.srt</code> URL to AnantPlay (player → Subtitles → search) or to the Companion's
-      emergency loader. The file is validated client-side first (cue count + timestamps must survive
-      the round-trip) and is capped at 2 MB.</p>
+    <div class="row">
+      <input id="audioIn" type="file" accept="audio/*,video/mp4,video/webm,video/x-matroska">
+      <button id="btnTranscribe" class="primary" type="button">ශ්‍රව්‍යතා කරන්න · Transcribe</button>
+    </div>
+    <p id="transcribeMsg" class="msg" role="status"></p>
+    <ul id="transcribeLinks" class="list"></ul>
+    <p class="hint">No audio? Manual mode: paste/upload any <code>.srt</code> or <code>.zip</code> below
+      to publish + translate it.</p>
     <div class="row">
       <input id="fileIn" type="file" accept=".srt,.vtt,.zip,.gz">
-      <button id="btnUpload" class="primary" type="button">ප්‍රකාශය · Publish</button>
+      <button id="btnUpload" class="primary" type="button">ප්‍රකාශය · Publish + translate</button>
     </div>
     <p id="uploadMsg" class="msg" role="status"></p>
     <ul id="uploadLinks" class="list"></ul>
   </section>
 
   <section class="card">
-    <h2>API · Endpoints (for power users and the Companion)</h2>
-    <ul class="api">
-      <li><code>GET /api/resolve?title=Clayface&amp;type=movie</code></li>
-      <li><code>GET /subtitles/movie/tt34890576.json?title=Clayface</code></li>
-      <li><code>GET /api/paired/movie:tt34890576:0:0.json</code></li>
-      <li><code>GET /sub/&lt;token&gt;.srt</code> <span>(202 with progress while translating)</span></li>
-      <li><code>GET /api/status</code> · <code>GET /health</code></li>
-    </ul>
+    <h2>යතුරු · Optional keys (only if the worker secrets are NOT set)</h2>
+    <p class="hint">Prefer the worker secrets (<code>wrangler secret put GEMINI_API_KEY</code> /
+      <code>SUBDL_API_KEY</code> / <code>GROQ_API_KEY</code>). The fields below are the emergency
+      fallback: request headers, kept only in this browser's localStorage, never logged.</p>
+    <div class="grid">
+      <label>Gemini API key <input id="optGeminiKey" type="password" placeholder="AIza…" autocomplete="off"></label>
+      <label>Gemini model <input id="optModel" placeholder="gemini-flash-latest" autocomplete="off"></label>
+      <label>SubDL API key <input id="optSubdlKey" type="password" placeholder="optional" autocomplete="off"></label>
+      <label>Subsource API key <input id="optSubsourceKey" type="password" placeholder="optional" autocomplete="off"></label>
+      <label>Groq API key (Whisper) <input id="optGroqKey" type="password" placeholder="gsk_…" autocomplete="off"></label>
+    </div>
+    <div class="row"><button id="btnSaveKeys" type="button">සුරකින්න · Save</button></div>
+    <p id="keysMsg" class="msg" role="status"></p>
+  </section>
+</main>
+
+<!-- ── Tab 4: Troubleshoot & Report (the 1-tap diagnostic log) ─────────── -->
+<main id="diagPane" class="pane" hidden>
+  <section class="card">
+    <h2>දෝෂ සොයන්න · Bridge &amp; provider health</h2>
+    <p class="hint">Live from <code>/api/diag</code> — privacy-safe: no API keys, no tokens, no IPs.
+      Refresh any time; the recent-error log keeps the last 25 events.</p>
+    <div class="row">
+      <button id="btnDiagRefresh" class="primary" type="button">නැවුම් කරන්න · Refresh health</button>
+    </div>
+    <dl id="diagStatus" class="kv"></dl>
+    <h3 class="diagSub">පරිවර්තන සපයන්නන් · Translation providers (circuit breakers)</h3>
+    <ul id="diagProviders" class="list"></ul>
+    <h3 class="diagSub">මූලාශ්‍ර 9 · The 9 subtitle source adapters (last seen)</h3>
+    <ul id="diagSources" class="list"></ul>
+    <h3 class="diagSub">මෑත දෝෂ ලොගය · Recent events (bounded ring, last 25)</h3>
+    <ul id="diagEvents" class="list"></ul>
+    <p id="diagMsg" class="msg" role="status"></p>
+  </section>
+
+  <section class="card">
+    <h2>1-Tap පරීක්ෂණය · 1-Tap Diagnostic Test</h2>
+    <p class="hint">Enter any movie title, IMDb id (<code>tt0133093</code>) or channel name. The bridge
+      dry-probes every source and reports HTTP codes, latencies and whether Official AnantPlay's
+      ~35 s retry budget holds. Optionally paste the exact error AnantPlay showed on screen.</p>
+    <div class="grid">
+      <label>නම / IMDb id / නාලිකාව (Title, IMDb id or channel)
+        <input id="diagQuery" placeholder="e.g. The Matrix · tt0133093 · Rupavahini" autocomplete="off">
+      </label>
+      <label>AnantPlay තිරයේ දෝෂය (on-screen error, optional)
+        <input id="diagError" placeholder="e.g. HTTP 451 · Channel is offline" autocomplete="off">
+      </label>
+    </div>
+    <div class="row">
+      <button id="btnDiagRun" class="primary" type="button">පරීක්ෂා කරන්න · Run diagnostic</button>
+      <button id="btnCopyReport" type="button">වාර්තාව පිටපත් · Copy Troubleshooting Report</button>
+    </div>
+    <div id="diagProbeOut" class="result" hidden>
+      <p id="diagProbeTitle" class="line"></p>
+      <ul id="diagProbeList" class="list"></ul>
+      <p id="diagProbeBudget" class="line" role="status"></p>
+    </div>
+    <p id="diagProbeMsg" class="msg" role="status"></p>
+    <label class="reportLabel">වාර්තාව · The shareable Markdown report (paste into an AnantPlay GitHub issue)</label>
+    <textarea id="reportOut" readonly rows="14" aria-label="Troubleshooting report"></textarea>
+    <p id="reportMsg" class="msg" role="status"></p>
   </section>
 </main>
 
 <footer>
-  <p class="hint">AnantPlay stays 100% official and unmodified — this bridge and the companion app are
-    separate, additive tools. <span id="ver"></span></p>
+  <p class="hint">AnantPlay stays 100% official and unmodified — this bridge is a separate, additive
+    Stremio-protocol addon. <span id="ver"></span></p>
 </footer>
 
 <script src="/app.js"></script>

@@ -1,23 +1,23 @@
-/* Sinhala Subtitle Bridge v3 — app.js (clean Status & Secret Verification dashboard).
+/* AnantPlay Sinhala/Tamil Subtitle Bridge v5 — app.js (the clean 4-tab dashboard).
  *
- * Security notes (audited by tests/security.test.js §6):
- *  - No innerHTML / outerHTML / document.write anywhere — every node is built with
- *    createElement + textContent.
- *  - The optional Gemini / SubDL keys are kept ONLY in this browser's localStorage and
- *    sent as request headers to the bridge backend. They are never logged, never
- *    embedded in URLs, and there is no hardcoded key in this file.
- *  - Uploads are validated client-side BEFORE publishing (parseSrtLite below): the
- *    cue count must match and every timestamp line must survive byte-for-byte —
- *    "cue count changed" / "timestamp changed" are hard rejections.
+ * Security invariants (audited by tests/security.test.js + the code review):
+ *  - NO innerHTML / outerHTML / document.write ANYWHERE — every node is built
+ *    with createElement + textContent (100% textContent discipline);
+ *  - the optional keys live ONLY in this browser's localStorage and travel as
+ *    request headers; they are never logged, never embedded in URLs, and there
+ *    is no hardcoded key in this file;
+ *  - every user-supplied string (titles, names, IMDb ids) is displayed via
+ *    textContent and sent URL-encoded — nothing is ever interpolated as HTML.
  */
 (function () {
   'use strict';
 
   var $ = function (id) { return document.getElementById(id); };
-  var DEFAULT_MODEL = 'gemini-flash-latest';
 
   function lsGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
   function lsSet(k, v) { try { if (v) localStorage.setItem(k, v); else localStorage.removeItem(k); } catch (e) { /* private mode */ } }
+
+  var DEFAULT_MODEL = 'gemini-flash-latest';
 
   /** Accept the known flash aliases; anything else sane passes through capped. */
   function normalizeModel(raw) {
@@ -50,9 +50,10 @@
     li.appendChild(a);
     list.appendChild(li);
   }
+  function clearList(list) { while (list.firstChild) list.removeChild(list.firstChild); }
 
   // ── tabs ──────────────────────────────────────────────────────────────────
-  var panes = { tabStatus: 'statusPane', tabManual: 'manualPane' };
+  var panes = { tabSetup: 'setupPane', tabPre: 'prePane', tabWhisper: 'whisperPane', tabDiag: 'diagPane' };
   Object.keys(panes).forEach(function (tabId) {
     $(tabId).addEventListener('click', function () {
       Object.keys(panes).forEach(function (t) {
@@ -62,19 +63,48 @@
     });
   });
 
-  // ── worker status card ────────────────────────────────────────────────────
+  // ── Tab 1: the one-URL setup ───────────────────────────────────────────────
+  var ADDON_URL = location.origin + '/manifest.json';
+  var INDEX_URL = location.origin + '/index.json';
+  var SL_INDEX_URL = 'https://raw.githubusercontent.com/dictationb1/srilanka-anantplay/main/index.json';
+  $('addonUrl').value = ADDON_URL;
+  $('indexUrl').value = INDEX_URL;
+  $('slIndexUrl').value = SL_INDEX_URL;
+
+  function copy(text, msgEl, label) {
+    var done = function () { msgEl.textContent = label + ' පිටපත් විය · copied ✓'; };
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done, function () { msgEl.textContent = label + ': ' + text; });
+    } else {
+      msgEl.textContent = label + ': ' + text;
+    }
+  }
+  $('btnCopyAddon').addEventListener('click', function () { copy(ADDON_URL, $('setupMsg'), 'Addon URL'); });
+  $('btnCopyIndex').addEventListener('click', function () { copy(INDEX_URL, $('setupMsg'), 'Bridge Combined Index URL'); });
+  $('btnCopySlIndex').addEventListener('click', function () { copy(SL_INDEX_URL, $('setupMsg'), 'Sri Lanka TV & Sites Index URL'); });
+
   function loadStatus() {
     fetch('/api/status').then(function (r) { return r.json(); }).then(function (j) {
       var list = $('statusList');
-      while (list.firstChild) list.removeChild(list.firstChild);
+      clearList(list);
       if (!j.ok) { $('statusMsg').textContent = 'තත්ත්වය කියවිය නොහැකි විය — worker නොනැවතී / status unavailable'; return; }
       kvRow(list, 'Version', j.version);
-      kvRow(list, 'Storage', j.storage === 'kv' ? 'Cloudflare KV (permanent job cache)' : 'Cache API + memory (bind SUBS_KV for permanent jobs)', j.storage === 'kv');
-      kvRow(list, 'Gemini secret (GEMINI_API_KEY)', j.secrets.gemini ? 'සකසා ඇත · configured ✓' : 'නොමැත · not set', j.secrets.gemini);
-      kvRow(list, 'SubDL secret (SUBDL_API_KEY)', j.secrets.subdl ? 'සකසා ඇත ✓' : 'අවශ්‍ය නම් ෴ · optional', j.secrets.subdl);
-      kvRow(list, 'Translation model', j.model);
-      kvRow(list, 'Publish cap', (j.limits.maxPublishBytes / 1024 / 1024).toFixed(0) + ' MB');
+      kvRow(list, 'Storage', j.storage === 'kv' ? 'Cloudflare KV (permanent cache)'
+        : (j.storage === 'local-disk' ? 'Local disk (zero-cloud LAN server)' : 'Cache API + memory (bind SUBS_KV!)'), j.storage === 'kv' || j.storage === 'local-disk');
+      kvRow(list, 'Sinhala chain', (j.translationChain || []).join(' → ') || 'none configured');
+      kvRow(list, 'Pivot order (no English anywhere)', (j.pivotOrder || []).join(', '));
+      kvRow(list, 'Whisper: Groq', j.whisper && j.whisper.groq ? 'සකසා ඇත ✓' : 'නොමැත · not set', j.whisper && j.whisper.groq);
+      kvRow(list, 'Whisper: Workers AI [ai] binding', j.whisper && j.whisper.workers_ai ? 'සකසා ඇත ✓' : 'නොමැත · not set', j.whisper && j.whisper.workers_ai);
+      kvRow(list, 'SubDL secret', j.secrets && j.secrets.subdl ? '✓' : 'optional');
+      kvRow(list, 'Subsource secret', j.secrets && j.secrets.subsource ? '✓' : 'optional');
+      kvRow(list, 'Audio cap', j.whisper && j.whisper.maxTranscribeBytes ? (j.whisper.maxTranscribeBytes / 1024 / 1024).toFixed(0) + ' MB / request' : '10 MB');
       $('ver').textContent = 'v' + j.version;
+      var fleet = $('fleetList');
+      clearList(fleet);
+      (j.sources || []).forEach(function (s) {
+        var li = el('li', null, s.label + (s.key ? ' — needs your key (optional)' : ' — keyless'));
+        fleet.appendChild(li);
+      });
       $('statusMsg').textContent = '';
     }).catch(function () {
       $('statusMsg').textContent = '/api/status ලබා ගැනීමට නොහැකි විය — is the worker deployed?';
@@ -82,169 +112,458 @@
   }
   loadStatus();
 
-  // ── quick verification (resolve → subtitles → live progress) ─────────────
-  function headers() {
-    var h = { 'Content-Type': 'application/json' };
+  // ── the optional request headers ───────────────────────────────────────────
+  function headers(extra) {
+    var h = extra || {};
     var gk = lsGet('si-bridge-gemini-key');
     var sk = lsGet('si-bridge-subdl-key');
+    var ss = lsGet('si-bridge-subsource-key');
     if (gk) h['X-Gemini-Key'] = gk;
     if (sk) h['X-SubDL-Key'] = sk;
+    if (ss) h['X-Subsource-Key'] = ss;
     var m = normalizeModel(lsGet('si-bridge-model'));
     if (m && m !== DEFAULT_MODEL) h['X-Gemini-Model'] = m;
     return h;
   }
 
-  var pollTimer = null;
-  function stopPoll() { if (pollTimer) { clearInterval(pollTimer); pollTimer = null; } }
+  // ── Tab 2: pre-translate & list entries ───────────────────────────────────
+  function resolveParams() {
+    var raw = ($('qTitle').value || '').trim();
+    var type = $('qType').value === 'series' ? 'series' : 'movie';
+    var season = Math.max(0, Number($('qSeason').value) || 0);
+    var episode = Math.max(0, Number($('qEpisode').value) || 0);
+    return { raw: raw, type: type, season: season, episode: episode };
+  }
 
-  function renderJob(j) {
-    $('testOut').hidden = false;
-    $('testTitle').textContent = (j.name ? j.name + ' · ' : '') + (j.imdb || '') + (j.cues ? ' · ' + j.cues + ' cues' : '');
-    var st = $('testStatus');
-    var bar = $('testBar'), fill = $('testFill');
-    var links = $('testLinks');
-    while (links.firstChild) links.removeChild(links.firstChild);
-    if (j.status === 'done') {
-      bar.hidden = true;
-      st.textContent = j.source === 'human' ? 'මිනිස් සිංහල උපසිරැසි හමු විය ✓ (Human Sinhala found)' : 'Gemini පරිවර්තනය සම්පූර්ණ ✓ (AI translation done)';
-      if (j.si && j.si.url) linkItem(links, 'සිංහල .srt (Sinhala)', j.si.url);
-      if (j.en && j.en.url) linkItem(links, 'English .srt (paired source)', j.en.url);
-      if (j.paired) linkItem(links, '/api/paired cue-lock JSON', j.paired);
-    } else if (j.status === 'translating') {
+  function resolve(q) {
+    if (/^tt\d{4,10}$/i.test(q.raw)) {
+      return Promise.resolve({ imdb: q.raw, name: q.raw, year: '' });
+    }
+    return fetch('/api/resolve?title=' + encodeURIComponent(q.raw) + '&type=' + q.type).then(function (r) { return r.json(); });
+  }
+
+  function subtitlesPath(q, imdb, lang) {
+    var p = '/subtitles/' + q.type + '/' + imdb;
+    if (q.type === 'series' && q.season > 0) p += ':' + q.season + ':' + Math.max(1, q.episode);
+    p += '.json';
+    var query = [];
+    if (lang) query.push('lang=' + lang);
+    if (q.raw && !/^tt/i.test(q.raw)) query.push('title=' + encodeURIComponent(q.raw));
+    return p + (query.length ? '?' + query.join('&') : '');
+  }
+
+  var warmTimer = null;
+  function stopWarm() { if (warmTimer) { clearInterval(warmTimer); warmTimer = null; } }
+
+  function renderWarm(job) {
+    var out = $('warmOut');
+    out.hidden = false;
+    $('warmTitle').textContent = job.name ? (job.name + (job.year ? ' (' + job.year + ')' : '')) : '';
+    $('warmStatus').textContent = 'තත්ත්වය · status: ' + job.status
+      + (job.quality ? ' · ' + job.quality : '')
+      + (job.progress !== undefined ? ' · ' + Math.round(job.progress * 100) + '%' : '')
+      + (job.eta_sec ? ' · ~' + job.eta_sec + 's' : '');
+    var links = $('warmLinks');
+    clearList(links);
+    if (job.si && job.si.url) linkItem(links, 'Sinhala .srt (' + (job.quality || job.status) + ')', job.si.url);
+    if (job.en && job.en.url) linkItem(links, 'English source .srt', job.en.url);
+    var bar = $('warmBar');
+    if (typeof job.progress === 'number' && job.status === 'translating') {
       bar.hidden = false;
-      fill.style.width = Math.round((j.progress || 0) * 100) + '%';
-      st.textContent = 'පරිවර්තනය සිදු වෙමින් · Translating batch ' + (j.done || 0) + '/' + (j.total || '?')
-        + (j.eta_sec ? ' · ETA ~' + j.eta_sec + 's' : '');
+      $('warmFill').style.width = Math.max(4, Math.round(job.progress * 100)) + '%';
     } else {
       bar.hidden = true;
-      st.textContent = 'තත්ත්වය: ' + (j.status || '?') + (j.error ? ' — ' + j.error : '');
     }
   }
 
-  function pollJob(path) {
-    stopPoll();
-    pollTimer = setInterval(function () {
-      fetch(path, { headers: headers() }).then(function (r) { return r.json(); }).then(function (j) {
-        renderJob(j);
-        if (j.status !== 'translating') stopPoll();
-      }).catch(function () { stopPoll(); });
-    }, 4000);
-  }
+  $('btnWarm').addEventListener('click', function () {
+    var q = resolveParams();
+    if (!q.raw) { $('warmMsg').textContent = 'නමක් හෝ IMDb id එකක් ලියන්න · type a title or tt… id'; return; }
+    stopWarm();
+    $('warmMsg').textContent = 'සොයමින්… · resolving…';
+    resolve(q).then(function (r) {
+      if (!r || !r.imdb) { $('warmMsg').textContent = 'නොදන්නා නමක් · no Cinemeta match'; return null; }
+      $('warmMsg').textContent = 'පෙර-පරිවර්තනය ඇරඹේ · pre-translating (si + ta)…';
+      var path = subtitlesPath(q, r.imdb, 'si');
+      var tick = function () {
+        fetch(path, { headers: headers() }).then(function (x) { return x.json(); }).then(function (j) {
+          if (!j || !j.status) { stopWarm(); $('warmMsg').textContent = 'දෝෂයක් · ' + JSON.stringify(j).slice(0, 120); return; }
+          var job = j; job.name = r.name; job.year = r.year;
+          renderWarm(job);
+          if (j.status === 'done' || j.status === 'error' || j.status === 'needs-key' || j.status === 'not-found') {
+            stopWarm();
+            if (j.status === 'done') $('warmMsg').textContent = 'සම්පූර්ණයි · warm forever (< 50 ms for every user)';
+            else $('warmMsg').textContent = j.error ? String(j.error).slice(0, 200) : j.status;
+          }
+        }).catch(function () { stopWarm(); $('warmMsg').textContent = 'නොකළ හැකි විය · request failed'; });
+      };
+      tick();
+      warmTimer = setInterval(tick, 3000);
+      // warm Tamil too (fire and forget)
+      var taPath = subtitlesPath(q, r.imdb, 'ta');
+      fetch(taPath, { headers: headers() }).catch(function () {});
+      return r;
+    }).catch(function () { $('warmMsg').textContent = 'සොයා ගැනීම අසාර්ථක විය · resolve failed'; });
+  });
 
-  $('btnTest').addEventListener('click', function () {
-    stopPoll();
-    var q = $('qTitle').value.trim();
-    var type = $('qType').value === 'tv' ? 'series' : 'movie';
-    var season = parseInt($('qSeason').value || '0', 10) || 0;
-    var episode = parseInt($('qEpisode').value || '0', 10) || 0;
-    if (!q) { $('testMsg').textContent = 'නමක් හෝ IMDb id එකක් ටයිප් කරන්න.'; return; }
-    $('testMsg').textContent = 'සොයමින්… · resolving…';
-    $('testOut').hidden = true;
-
-    var step = null;
-    if (/^tt\d{4,10}$/.test(q)) {
-      step = Promise.resolve({ ok: true, imdb: q, name: '', type: type, season: season, episode: episode });
-    } else {
-      step = fetch('/api/resolve?title=' + encodeURIComponent(q) + '&type=' + type
-        + (season ? '&season=' + season : '') + (episode ? '&episode=' + episode : ''))
-        .then(function (r) { return r.json(); });
-    }
-    step.then(function (res) {
-      if (!res.ok) { $('testMsg').textContent = 'හමු නොවීය: ' + (res.error || 'no Cinemeta match'); return null; }
-      $('testMsg').textContent = '';
-      var p = '/subtitles/' + res.type + '/' + res.imdb + '.json?title=' + encodeURIComponent(q)
-        + (res.season ? '&season=' + res.season : '') + (res.episode ? '&episode=' + res.episode : '');
-      return fetch(p, { headers: headers() }).then(function (r) { return r.json(); }).then(function (j) {
-        j.name = j.name || res.name;
-        renderJob(j);
-        if (j.status === 'translating') pollJob(p);
-        if (j.status === 'needs-key') $('testMsg').textContent = 'Gemini secret නොමැත — Manual ටැබ් එකේ key එකක් දාන්න හෝ wrangler secret put GEMINI_API_KEY කරන්න.';
-        if (j.status === 'not-found') $('testMsg').textContent = 'මෙම තේමාවට උපසිරැසි නොමැත (no human Sinhala and no English source).';
-        return j;
+  $('btnList').addEventListener('click', function () {
+    var q = resolveParams();
+    if (!q.raw) { $('warmMsg').textContent = 'නමක් හෝ IMDb id එකක් ලියන්න · type a title or tt… id'; return; }
+    stopWarm();
+    $('warmMsg').textContent = 'ලැයිස්තුව · listing (the exact shape AnantPlay gets)…';
+    resolve(q).then(function (r) {
+      if (!r || !r.imdb) { $('warmMsg').textContent = 'නොදන්නා නමක් · no Cinemeta match'; return; }
+      return fetch(subtitlesPath(q, r.imdb, null), { headers: headers() }).then(function (x) { return x.json(); }).then(function (j) {
+        var out = $('warmOut');
+        out.hidden = false;
+        $('warmTitle').textContent = r.name + (r.year ? ' (' + r.year + ')' : '');
+        $('warmStatus').textContent = (j.subtitles || []).length + ' entries · server ranking order';
+        var links = $('warmLinks');
+        clearList(links);
+        (j.subtitles || []).forEach(function (e) {
+          var li = el('li');
+          var a = el('a', null, e.lang + ' · ' + (e.subtitleFileName || e.id));
+          a.href = e.url;
+          a.target = '_blank';
+          a.rel = 'noopener';
+          li.appendChild(a);
+          links.appendChild(li);
+        });
+        $('warmBar').hidden = true;
+        $('warmMsg').textContent = '';
       });
-    }).catch(function () {
-      $('testMsg').textContent = 'ජාල දෝෂයකි — නැවත උත්සාහ කරන්න.';
-    });
+    }).catch(function () { $('warmMsg').textContent = 'නොකළ හැකි විය · request failed'; });
   });
 
-  // ── manual tab: optional keys ─────────────────────────────────────────────
-  $('optGeminiKey').value = lsGet('si-bridge-gemini-key');
-  $('optModel').value = lsGet('si-bridge-model') || DEFAULT_MODEL;
-  $('optSubdlKey').value = lsGet('si-bridge-subdl-key');
-  $('btnSaveKeys').addEventListener('click', function () {
-    lsSet('si-bridge-gemini-key', $('optGeminiKey').value.trim());
-    lsSet('si-bridge-model', normalizeModel($('optModel').value));
-    lsSet('si-bridge-subdl-key', $('optSubdlKey').value.trim());
-    $('keysMsg').textContent = 'සුරැකිණි ✓ (this browser only — request headers from now on)';
-    loadStatus();
+  // ── Tab 3a: the Whisper audio-to-SRT studio ────────────────────────────────
+  $('btnTranscribe').addEventListener('click', function () {
+    var f = $('audioIn').files && $('audioIn').files[0];
+    if (!f) { $('transcribeMsg').textContent = 'ඕඩියෝ ගොනුවක් තෝරන්න · pick an audio/video file first'; return; }
+    var sizeMb = f.size / 1024 / 1024;
+    if (sizeMb > 10) { $('transcribeMsg').textContent = 'ගොනුව 10 MB ට වැඩියි — කොටස් වලට කපන්න · over 10 MB, split the clip'; return; }
+    var imdb = ($('wImdb').value || '').trim();
+    if (imdb && !/^tt\d{4,10}$/.test(imdb)) { $('transcribeMsg').textContent = 'IMDb id වැරදියි · want tt1234567'; return; }
+    var msg = $('transcribeMsg');
+    msg.textContent = 'ශ්‍රව්‍යතාව ක්‍රියාත්මකයි · transcribing (Whisper)…';
+    var fd = new FormData();
+    fd.append('file', f);
+    fd.append('langs', 'si,ta');
+    if (imdb) fd.append('imdb', imdb);
+    var name = ($('wName').value || '').trim();
+    if (name) fd.append('name', name.slice(0, 100));
+    var h = {};
+    var gq = lsGet('si-bridge-groq-key');
+    if (gq) h['X-Groq-Key'] = gq;
+    fetch('/api/transcribe', { method: 'POST', headers: h, body: fd }).then(function (r) { return r.json(); }).then(function (j) {
+      var links = $('transcribeLinks');
+      clearList(links);
+      if (!j.ok) { msg.textContent = 'දෝෂය: ' + String(j.error || 'unknown').slice(0, 220); return; }
+      msg.textContent = 'සම්පූර්ණයි · ' + j.provider + ' · ' + j.cues + ' timed cues';
+      linkItem(links, 'Transcript .srt (English, Whisper)', j.transcript.url);
+      Object.keys(j.langs || {}).forEach(function (lang) {
+        var rec = j.langs[lang];
+        if (rec.url) linkItem(links, lang + ' .srt — ' + rec.status + (rec.imdbBound ? ' (bound to ' + j.imdb + ' — every AnantPlay user gets it)' : ''), rec.url);
+        else if (rec.error) links.appendChild(el('li', null, lang + ': ' + String(rec.error).slice(0, 160)));
+      });
+    }).catch(function () { msg.textContent = 'ඉල්ලීම අසාර්ථක විය · request failed'; });
   });
 
-  // ── client-side SRT validation (the same contract the worker enforces) ────
-  var TS = /^(\d+:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d+:\d{2}:\d{2}[,.]\d{1,3})/;
+  // ── Tab 3b: manual .srt/.zip publish + translate ───────────────────────────
+  /** Strict client-side validation BEFORE any publish (parity with the
+   *  worker's validator): the cue count must match and every timestamp line
+   *  must survive the round-trip byte-for-byte. */
   function parseSrtLite(text) {
     var cues = [];
     var blocks = String(text).split(/\n\n+/);
-    for (var b = 0; b < blocks.length; b++) {
-      var lines = blocks[b].split('\n').filter(function (l) { return l.trim() !== ''; });
+    for (var i = 0; i < blocks.length; i++) {
+      var lines = blocks[i].split('\n').filter(function (l) { return l.trim() !== ''; });
       if (lines.length < 2) continue;
-      var i = 0;
-      if (/^\d+$/.test(lines[0].trim())) i = 1;
-      if (!lines[i] || !TS.test(lines[i])) continue;
-      cues.push({ ts: lines[i], text: lines.slice(i + 1).join('\n') });
+      var at = /^\d+$/.test(lines[0].trim()) ? 1 : 0;
+      if (!lines[at] || lines[at].indexOf('-->') < 0) continue;
+      cues.push(lines[at]);
     }
     return cues;
   }
 
-  /** Reject an upload whose cues would not survive the round-trip intact. */
   function validateSrtRoundTrip(text) {
     var cues = parseSrtLite(text);
-    if (!cues.length) return 'not a subtitle file (no "-->" cues found)';
-    var rebuilt = cues.map(function (c, n) { return (n + 1) + '\n' + c.ts + '\n' + c.text; }).join('\n\n') + '\n';
-    var again = parseSrtLite(rebuilt);
-    if (again.length !== cues.length) return 'cue count changed (' + cues.length + ' → ' + again.length + ') — file rejected';
+    if (cues.length < 1) return 'cue count changed (no cues found)';
+    var again = parseSrtLite(cues.join('\n') + '\n');
+    if (again.length !== cues.length) return 'cue count changed (' + cues.length + ' → ' + again.length + ')';
     for (var i = 0; i < cues.length; i++) {
-      if (cues[i].ts !== again[i].ts) return 'timestamp changed at cue ' + (i + 1) + ' — file rejected';
+      if (cues[i] !== again[i]) return 'timestamp changed at cue ' + (i + 1);
     }
-    return null; // valid
+    return null;
   }
 
-  // ── manual tab: publish a local file ──────────────────────────────────────
   $('btnUpload').addEventListener('click', function () {
     var f = $('fileIn').files && $('fileIn').files[0];
-    if (!f) { $('uploadMsg').textContent = 'ගොනුවක් තෝරන්න · pick a .srt / .zip / .gz file'; return; }
-    $('uploadMsg').textContent = 'කියවමින්… · reading…';
-    var fr = new FileReader();
-    fr.onerror = function () { $('uploadMsg').textContent = 'ගොනුව කියවීමට නොහැකි විය.'; };
-    fr.onload = function () {
-      var bytes = new Uint8Array(fr.result);
-      var isPlain = /\.(srt|vtt)$/i.test(f.name);
-      if (isPlain) {
-        // validate BEFORE upload: plain text only
-        var text = new TextDecoder('utf-8').decode(bytes);
+    if (!f) { $('uploadMsg').textContent = 'ගොනුවක් තෝරන්න · pick a .srt/.vtt/.zip/.gz file'; return; }
+    var msg = $('uploadMsg');
+    if (/\.srt$|\.vtt$/i.test(f.name)) {
+      f.text().then(function (text) {
         var err = validateSrtRoundTrip(text);
-        if (err) { $('uploadMsg').textContent = 'වලංගු නොවේ: ' + err; return; }
-      }
-      $('uploadMsg').textContent = 'ප්‍රකාශය කරමින්… · publishing…';
-      fetch('/api/publish-srt', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ b64: b64Of(bytes) }),
-      }).then(function (r) { return r.json(); }).then(function (j) {
-        if (!j.ok) { $('uploadMsg').textContent = 'ප්‍රකාශය අසාර්ථක: ' + (j.error || '?'); return; }
-        $('uploadMsg').textContent = 'ප්‍රකාශය සාර්ථක ✓ · ' + j.cues + ' cues';
-        var links = $('uploadLinks');
-        while (links.firstChild) links.removeChild(links.firstChild);
-        linkItem(links, j.url, j.url);
-      }).catch(function (e) {
-        $('uploadMsg').textContent = 'ජාලය: ' + e;
-      });
-    };
-    fr.readAsArrayBuffer(f);
+        if (err) { msg.textContent = 'ප්‍රතික්ෂේපයි · rejected — ' + err; return; }
+        msg.textContent = 'පරිවර්තනය ක්‍රියාත්මකයි · translating (si + ta)…';
+        return fetch('/api/subs-direct', {
+          method: 'POST',
+          headers: headers({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ srt: text, name: f.name.slice(0, 100), lang: 'si' }),
+        }).then(function (r) { return r.json(); }).then(function (j) { renderPublish(j, msg); });
+      }).catch(function () { msg.textContent = 'ගොනුව කියවිය නොහැක · cannot read file'; });
+      return;
+    }
+    // zip/gz → the worker extracts + publishes
+    msg.textContent = 'ප්‍රකාශය ක්‍රියාත්මකයි · publishing…';
+    var fd = new FormData();
+    fd.append('file', f);
+    fetch('/api/publish-srt', { method: 'POST', body: fd }).then(function (r) { return r.json(); }).then(function (j) {
+      var links = $('uploadLinks');
+      clearList(links);
+      if (!j.ok) { msg.textContent = 'දෝෂය: ' + String(j.error || '').slice(0, 180); return; }
+      msg.textContent = 'ප්‍රකාශය විය · published (' + j.cues + ' cues)';
+      linkItem(links, 'Published .srt', j.url);
+    }).catch(function () { msg.textContent = 'ඉල්ලීම අසාර්ථක විය · request failed'; });
   });
 
-  function b64Of(bytes) {
-    var s = '';
-    for (var i = 0; i < bytes.length; i++) s += String.fromCharCode(bytes[i]);
-    return btoa(s);
+  function renderPublish(j, msg) {
+    var links = $('uploadLinks');
+    clearList(links);
+    if (!j || !j.ok) { msg.textContent = 'දෝෂය: ' + String((j && j.error) || 'translation failed').slice(0, 200); return; }
+    msg.textContent = 'පරිවර්තනය ඇරඹුණි · status: ' + j.status;
+    if (j.si && j.si.url) linkItem(links, 'Sinhala .srt', j.si.url);
+    if (j.en && j.en.url) linkItem(links, 'English source .srt', j.en.url);
   }
+
+  // ── Tab 3c: the optional keys card ─────────────────────────────────────────
+  function loadKeys() {
+    $('optGeminiKey').value = lsGet('si-bridge-gemini-key');
+    $('optSubdlKey').value = lsGet('si-bridge-subdl-key');
+    $('optSubsourceKey').value = lsGet('si-bridge-subsource-key');
+    $('optGroqKey').value = lsGet('si-bridge-groq-key');
+    $('optModel').value = lsGet('si-bridge-model');
+  }
+  loadKeys();
+  $('btnSaveKeys').addEventListener('click', function () {
+    lsSet('si-bridge-gemini-key', $('optGeminiKey').value.trim());
+    lsSet('si-bridge-subdl-key', $('optSubdlKey').value.trim());
+    lsSet('si-bridge-subsource-key', $('optSubsourceKey').value.trim());
+    lsSet('si-bridge-groq-key', $('optGroqKey').value.trim());
+    lsSet('si-bridge-model', $('optModel').value.trim());
+    $('keysMsg').textContent = 'සුරැකිණි · saved (this browser only, sent as headers)';
+    loadStatus();
+  });
+
+  // ── Tab 4: Troubleshoot & Report (the 1-tap diagnostic log) ────────────────
+  // Everything renders from /api/diag JSON via textContent only. The copied
+  // report is built ONLY from that scrubbed JSON + the user's own inputs +
+  // the public setup URLs — localStorage keys are NEVER read here.
+  var lastDiag = null;
+
+  function agoOf(iso) {
+    var ms = Date.now() - Date.parse(iso || '');
+    if (!isFinite(ms) || ms < 0) return '';
+    if (ms < 60000) return Math.round(ms / 1000) + 's ago';
+    if (ms < 3600000) return Math.round(ms / 60000) + 'm ago';
+    return Math.round(ms / 3600000) + 'h ago';
+  }
+
+  function renderDiag(j) {
+    var st = $('diagStatus');
+    clearList(st);
+    kvRow(st, 'Bridge version', 'v' + j.version + ' · ' + (j.generatedAt || ''), true);
+    kvRow(st, 'Storage', j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (permanent cache)' : 'cache+memory — bind SUBS_KV!', !!(j.runtime && j.runtime.kvBound));
+    kvRow(st, 'Workers AI [ai] binding', j.runtime && j.runtime.aiBound ? 'bound ✓' : 'not bound (optional)', !!(j.runtime && j.runtime.aiBound));
+    kvRow(st, 'Sinhala chain', ((j.translation && j.translation.chainSi) || []).join(' → ') || 'none configured');
+    kvRow(st, 'Tamil chain', ((j.translation && j.translation.chainTa) || []).join(' → ') || 'none configured');
+    kvRow(st, 'Whisper', 'Groq: ' + (j.whisper && j.whisper.groq ? '✓' : '—') + ' · Workers AI: ' + (j.whisper && j.whisper.workers_ai ? '✓' : '—'));
+
+    var pl = $('diagProviders');
+    clearList(pl);
+    var provs = (j.translation && j.translation.providers) || {};
+    Object.keys(provs).forEach(function (id) {
+      var p = provs[id];
+      var br = p.breaker || {};
+      var txt = id + ' — ' + (p.configured ? 'configured ✓' : 'not configured')
+        + ' · breaker: ' + (br.state === 'tripped' ? 'TRIPPED (' + br.cooldownSec + 's cooldown)' : 'ok');
+      var li = el('li', null, txt);
+      if (br.state === 'tripped') li.classList.add('bad');
+      pl.appendChild(li);
+    });
+
+    var sl = $('diagSources');
+    clearList(sl);
+    (j.sources || []).forEach(function (s) {
+      var seen = s.lastSeen;
+      var txt = s.id + ' (' + s.label + ')' + (s.keyNeeded ? ' · your key' : '')
+        + ' — ' + (seen
+          ? seen.status + (seen.code ? ' ' + seen.code : '') + ' · ' + agoOf(seen.t) + (seen.detail ? ' · ' + seen.detail : '')
+          : 'no events yet');
+      var li = el('li', null, txt);
+      if (seen && seen.status === 'error') li.classList.add('bad');
+      if (seen && seen.status === 'ok') li.classList.add('ok');
+      sl.appendChild(li);
+    });
+
+    var ev = $('diagEvents');
+    clearList(ev);
+    var events = j.events || [];
+    if (!events.length) ev.appendChild(el('li', null, 'no events recorded yet — run a diagnostic or play a movie'));
+    events.forEach(function (e) {
+      var li = el('li', null, (e.t || '') + ' · ' + e.kind + ':' + e.id + ' · ' + e.status
+        + (e.code ? ' ' + e.code : '') + (e.ms ? ' · ' + e.ms + 'ms' : '') + (e.detail ? ' · ' + e.detail : ''));
+      if (e.status === 'error' || e.status === 'tripped') li.classList.add('bad');
+      ev.appendChild(li);
+    });
+
+    var out = $('diagProbeOut');
+    if (j.probe) {
+      out.hidden = false;
+      var r = j.probe.resolved;
+      $('diagProbeTitle').textContent = r
+        ? 'Probe: ' + (r.title || j.probe.input) + ' (' + r.imdb + (r.type === 'series' ? ' · series' : ' · movie') + ')'
+        : 'Probe: ' + j.probe.input + ' — ' + (j.probe.note || 'no match');
+      var list = $('diagProbeList');
+      clearList(list);
+      (j.probe.legs || []).forEach(function (leg) {
+        var txt = leg.id + ' — ' + leg.status
+          + (leg.httpStatus ? ' · HTTP ' + leg.httpStatus : '')
+          + (leg.ms ? ' · ' + leg.ms + ' ms' : '')
+          + (leg.hits ? ' · ' + leg.hits + ' hits' : '')
+          + (leg.reason ? ' · ' + leg.reason : '')
+          + (leg.error ? ' · ' + leg.error : '');
+        var li = el('li', null, txt);
+        if (leg.status === 'error') li.classList.add('bad');
+        if (leg.status === 'ok') li.classList.add('ok');
+        list.appendChild(li);
+      });
+      var b = j.probe.anantPlayBudget || {};
+      $('diagProbeBudget').textContent = 'AnantPlay ~' + (b.retryBudgetSec || 35) + 's retry budget: '
+        + (b.satisfied ? 'SATISFIED ✓' : 'EXCEEDED ✗') + ' · probe took ' + j.probe.elapsedMs + ' ms';
+    } else {
+      out.hidden = true;
+    }
+  }
+
+  function loadDiag(probeInput) {
+    var q = probeInput ? '?probe=' + encodeURIComponent(probeInput) : '';
+    $('diagMsg').textContent = 'කියවමින්… · loading /api/diag…';
+    return fetch('/api/diag' + q).then(function (r) { return r.json(); }).then(function (j) {
+      if (!j || !j.ok) { $('diagMsg').textContent = 'දෝෂය · diag unavailable'; return null; }
+      lastDiag = j;
+      renderDiag(j);
+      $('diagMsg').textContent = 'යාවත්කාලීනයි · updated ' + (j.generatedAt || '');
+      $('reportOut').value = buildReport(j);
+      return j;
+    }).catch(function () {
+      $('diagMsg').textContent = '/api/diag ලබා ගැනීමට නොහැකි විය — is the worker deployed?';
+      return null;
+    });
+  }
+
+  /** The crisp, privacy-scrubbed Markdown report — ready to paste into an
+   *  Official AnantPlay GitHub issue. Built ONLY from the scrubbed /api/diag
+   *  JSON + the user's own two inputs + the public setup URLs. */
+  function buildReport(j) {
+    var L = [];
+    L.push('# AnantPlay Sinhala/Tamil Bridge — Troubleshooting Report');
+    L.push('');
+    L.push('- Generated: ' + (j.generatedAt || new Date().toISOString()));
+    L.push('- Bridge: v' + j.version + ' · ' + location.origin);
+    L.push('- Storage: ' + (j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (permanent cache)' : 'cache+memory ⚠ (SUBS_KV NOT bound — bind it)'));
+    L.push('- Workers AI [ai] binding: ' + (j.runtime && j.runtime.aiBound ? 'yes' : 'no'));
+    L.push('- Sinhala chain: ' + (((j.translation && j.translation.chainSi) || []).join(' → ') || 'none configured'));
+    L.push('- Tamil chain: ' + (((j.translation && j.translation.chainTa) || []).join(' → ') || 'none configured'));
+    L.push('- Whisper: Groq ' + (j.whisper && j.whisper.groq ? '✓' : '—') + ' · Workers AI ' + (j.whisper && j.whisper.workers_ai ? '✓' : '—'));
+    L.push('');
+    L.push('## Translation providers (circuit breakers)');
+    var provs = (j.translation && j.translation.providers) || {};
+    Object.keys(provs).forEach(function (id) {
+      var p = provs[id]; var br = p.breaker || {};
+      L.push('- ' + id + ': ' + (p.configured ? 'configured ✓' : 'not configured')
+        + ' · breaker ' + (br.state === 'tripped' ? 'TRIPPED (' + br.cooldownSec + 's cooldown left)' : 'ok'));
+    });
+    L.push('');
+    L.push('## Source probe' + (j.probe ? ' — input: "' + j.probe.input + '"' : ' (not run — enter a title/IMDb id and tap Run diagnostic)'));
+    if (j.probe) {
+      if (j.probe.resolved) {
+        var r = j.probe.resolved;
+        L.push('Resolved: ' + (r.title || '?') + ' (' + r.imdb + ', ' + r.type + (r.season ? ', S' + r.season + 'E' + r.episode : '') + ')');
+      } else if (j.probe.note) {
+        L.push(j.probe.note);
+      }
+      if ((j.probe.legs || []).length) {
+        L.push('');
+        L.push('| Source | Status | HTTP | Latency | Hits |');
+        L.push('|---|---|---|---|---|');
+        j.probe.legs.forEach(function (leg) {
+          L.push('| ' + leg.id + ' | ' + leg.status + (leg.reason ? ' (' + leg.reason + ')' : '') + (leg.error ? ' (' + leg.error + ')' : '')
+            + ' | ' + (leg.httpStatus || '—') + ' | ' + (leg.ms || 0) + ' ms | ' + (leg.hits || 0) + ' |');
+        });
+      }
+      var b = j.probe.anantPlayBudget || {};
+      L.push('');
+      L.push('AnantPlay ~' + (b.retryBudgetSec || 35) + ' s HTTP-202 retry budget: ' + (b.satisfied ? 'SATISFIED ✓' : 'EXCEEDED ✗') + ' (probe ' + j.probe.elapsedMs + ' ms)');
+    }
+    L.push('');
+    L.push('## Recent bridge events (bounded ring, last ' + ((j.limits && j.limits.ringCap) || 25) + ', privacy-scrubbed)');
+    var events = j.events || [];
+    if (!events.length) L.push('- none recorded yet');
+    events.forEach(function (e) {
+      L.push('- ' + (e.t || '') + ' · ' + e.kind + ':' + e.id + ' · ' + e.status + (e.code ? ' ' + e.code : '') + (e.ms ? ' · ' + e.ms + 'ms' : '') + (e.detail ? ' · ' + e.detail : ''));
+    });
+    L.push('');
+    L.push('## Official AnantPlay setup checklist');
+    L.push('- [ ] AnantPlay v2.27.1+ installed (Settings → About)');
+    L.push('- [ ] Settings → Player → Subtitle addon = ' + location.origin + '/manifest.json');
+    L.push('- [ ] Settings → Subtitles → Auto subtitles = Sinhala (සිංහල) or Tamil (தமிழ்)');
+    L.push('- [ ] Sri Lanka TV: Settings → Sources → Add index by link = ' + SL_INDEX_URL);
+    L.push('- [ ] Or the combined index (bridge + TV): ' + location.origin + '/index.json');
+    L.push('- [ ] ' + location.origin + '/health opens in a browser and shows "ok"');
+    var userError = ($('diagError').value || '').trim();
+    if (userError) {
+      L.push('');
+      L.push('## Error shown by Official AnantPlay (user-entered)');
+      userError.split('\n').forEach(function (ln) { L.push('> ' + ln); });
+    }
+    L.push('');
+    L.push('---');
+    L.push('Privacy: no API keys, tokens or IP addresses are included in this report.');
+    L.push('Share with Official AnantPlay: https://github.com/AnantPlay/android/issues');
+    return L.join('\n');
+  }
+
+  $('btnDiagRefresh').addEventListener('click', function () { loadDiag(null); });
+
+  $('btnDiagRun').addEventListener('click', function () {
+    var q = ($('diagQuery').value || '').trim();
+    if (!q) { $('diagProbeMsg').textContent = 'නමක් / IMDb id එකක් / නාලිකාවක් ලියන්න · type a title, tt… id or channel name'; return; }
+    $('diagProbeMsg').textContent = 'පරීක්ෂා කරමින්… · probing every source (dry, nothing published)…';
+    loadDiag(q).then(function (j) {
+      $('diagProbeMsg').textContent = j ? 'සම්පූර්ණයි · diagnostic complete — the report below is ready to copy' : 'දෝෂයක් · diagnostic failed';
+    });
+  });
+
+  $('btnCopyReport').addEventListener('click', function () {
+    var finish = function (j) {
+      var text = buildReport(j);
+      $('reportOut').value = text;
+      var done = function () { $('reportMsg').textContent = 'වාර්තාව පිටපත් විය · report copied ✓ — paste it into the AnantPlay GitHub issue'; };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () {
+          $('reportMsg').textContent = 'පිටපත් කළ නොහැක — පහත පෙළ තෝරා පිටපත් කරන්න · select the text below and copy manually';
+        });
+      } else {
+        $('reportMsg').textContent = 'පහත පෙළ තෝරා පිටපත් කරන්න · select the text below and copy manually';
+      }
+    };
+    if (lastDiag) finish(lastDiag);
+    else loadDiag(null).then(function (j) { if (j) finish(j); });
+  });
+
+  // first paint of Tab 4 happens lazily on first open (zero cost until asked)
+  var diagLoaded = false;
+  $('tabDiag').addEventListener('click', function () {
+    if (!diagLoaded) { diagLoaded = true; loadDiag(null); }
+  });
 })();
