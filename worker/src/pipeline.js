@@ -41,18 +41,19 @@
 import {
   sha256Hex, publishSrt, parseSrtCues, reassembleSrt, toCleanSrt,
   openSubsSearch, stremioOsSearch, subdlSearch, pirateLkSearch, fetchUpstreamSub, SUBDL_UA,
-  encodeV5Token, decodeV5Token,
+  encodeV5Token, decodeV5Token, noteFetchBudget,
 } from './lib.js';
 import {
   chainOf, providerStatus, translateWithFailover, ProviderError,
 } from './providers.js';
+import { recordEvent } from './ring.js';
 import { DEFAULT_LANG, LANGUAGES, langOf, isKnownLang, scriptReOf, maxCharsOf, pivotCandidatesFor } from './languages.js';
 import {
   cinemetaContext, registerForGenres, flagCuesForPolish, buildPolishPrompt, validPolishedCue,
 } from './cinema.js';
 import { searchHumanSubsCached } from './sources.js';
 
-const PIPELINE_VERSION = '5.0.0';
+const PIPELINE_VERSION = '5.1.0';
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 const MIN_CUES = 8;                 // below this the file is not a real subtitle track
 const MAX_CUES = 6000;              // a 4-hour movie has ~4000 cues; refuse anything absurd
@@ -63,6 +64,24 @@ const STALLED_MS = 150000;          // translating + no progress update for 2.5 
 const RESTART_ERROR_AFTER_MS = 60000;
 const CONCURRENCY = 2;              // ≤2 batches in flight — RPM-safe on every free tier
 const LOCK_TTL_MS = 90000;          // single-flight heartbeat window
+
+// ── v5.1: honest error codes + the poisoned-KV auto-heal ─────────────────────
+// The v5.0 lie: a blown 50-subrequest cap, a blocked redirect host or a 403
+// download was ALL labelled `no-source`, negativeJob stored it in SUBS_KV with
+// NO TTL, and /sub/v5 answered the hardcoded “no subtitle source found in any
+// language for this title” FOREVER — while 139 TheSubtitleDB + 73 OpenSubtitles
+// English files were one query away. v5.1 rules:
+//   · schemaVer 51 is stamped on every job record; ANY stored error job with
+//     !schemaVer || schemaVer < 51 is stale by definition (a v5.0-shaped
+//     poisoned entry) and auto-retried on the next request;
+//   · even a v5.1 `no-source` expires after 15 minutes (NEVER forever);
+//   · `download-failed` / `provider-failed` expire after 60 seconds;
+//   · ?fresh=1 on /sub/<token>.srt forces an immediate fresh retry.
+const SCHEMA_VER = 51;
+const NO_SOURCE_TTL_MS = 15 * 60 * 1000; // a proven no-source is only final for 15 min
+const FAIL_TTL_MS = 60 * 1000;           // download/provider failures: retry in 60 s
+const NO_SOURCE_TTL_S = 900;             // KV expirationTtl (seconds) for no-source jobs
+const FAIL_TTL_S = 60;                   // KV expirationTtl (seconds) for other error jobs
 
 // ─────────────────────────────────────────────────────────────────────────────
 // job store — KV when bound, per-isolate Map fallback otherwise (dev / no-KV parity)
@@ -80,8 +99,14 @@ async function kvGet(env, key) {
   return v === undefined ? null : v;
 }
 
-async function kvPut(env, key, value) {
-  if (env && env.SUBS_KV) { await env.SUBS_KV.put(key, value); return; }
+/** v5.1: optional TTL — error jobs EXPIRE (no-source 15 min, other failures
+ * 60 s) so a poisoned entry can never answer 404 forever. KV only (the
+ * per-isolate Map fallback lives and dies with the isolate anyway). */
+async function kvPut(env, key, value, ttlSeconds) {
+  if (env && env.SUBS_KV) {
+    await env.SUBS_KV.put(key, value, ttlSeconds ? { expirationTtl: ttlSeconds } : undefined);
+    return;
+  }
   memStore().set(key, value);
 }
 
@@ -218,9 +243,29 @@ async function getJob(env, jobId) {
   try { return JSON.parse(raw); } catch (e) { return null; }
 }
 
+/** v5.1: every job record is stamped schemaVer 51. Error jobs additionally
+ *  carry their KV TTL (no-source 15 min / other 60 s) — on the real KV the
+ *  entry evaporates by itself; on the memory fallback (or an already-poisoned
+ *  pre-5.1 KV entry) the staleness checks below auto-heal them instead. */
 async function putJob(env, job) {
   job.updatedAt = Date.now();
-  await kvPut(env, 'job:' + job.id, JSON.stringify(job));
+  job.schemaVer = SCHEMA_VER;
+  const ttl = job.status === 'error'
+    ? (job.errorCode === 'no-source' ? NO_SOURCE_TTL_S : FAIL_TTL_S)
+    : undefined;
+  await kvPut(env, 'job:' + job.id, JSON.stringify(job), ttl);
+}
+
+/** v5.1: is a stored ERROR job still authoritative, or stale (auto-heal)?
+ *  · any error job without schemaVer 51 is a v5.0-shaped poisoned entry → stale;
+ *  · no-source: authoritative for 15 minutes only;
+ *  · download-failed / provider-failed / anything else: 60 seconds. */
+function errorJobIsStale(job, now) {
+  if (!job || job.status !== 'error') return false;
+  const t = now || Date.now();
+  if (!job.schemaVer || Number(job.schemaVer) < SCHEMA_VER) return true;
+  const age = t - (job.updatedAt || 0);
+  return age > (job.errorCode === 'no-source' ? NO_SOURCE_TTL_MS : FAIL_TTL_MS);
 }
 
 // ── the single-flight lock ──────────────────────────────────────────────────
@@ -295,10 +340,28 @@ async function cinemetaResolve(title, type, env) {
 
 /** IMDb id → {imdb, name, year} via the Cinemeta meta detail endpoint. */
 async function cinemetaMeta(type, imdb, env) {
+  noteFetchBudget();
   const j = await cinemetaFetch(env, '/meta/' + type + '/' + encodeURIComponent(imdb) + '.json');
   const m = j && j.meta ? j.meta : null;
   if (!m) return { imdb, name: imdb, year: '' };
   return { imdb, name: String(m.name || imdb), year: String(m.releaseInfo || m.year || '') };
+}
+
+/** v5.1: the 30-day KV-cached Cinemeta meta — the lazy /sub/v5 start has no
+ *  title of its own, and the Lankan search boxes need one. A repeat poll costs
+ *  ZERO subrequests for this leg. Best-effort: Cinemeta failure returns null
+ *  and the search simply runs without the Lankan legs. */
+async function metaOf(env, type, imdb) {
+  const key = 'meta:' + type + ':' + imdb;
+  const cached = await kvGet(env, key).catch(() => null);
+  if (cached) {
+    try { const j = JSON.parse(cached); if (j && j.name) return j; } catch (e) { /* refetch */ }
+  }
+  try {
+    const m = await cinemetaMeta(type, imdb, env);
+    if (m && m.name) { await kvPut(env, key, JSON.stringify(m)).catch(() => {}); return m; }
+  } catch (e) { /* best-effort */ }
+  return null;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -355,14 +418,19 @@ function buildPairedCues(enCues, siTexts) {
  * this because their chunking respects the request caps). */
 async function translateBatchRobust(env, items, cfg) {
   let lastErr = null;
+  // v5.1: a truncation may arrive EITHER as the raw ProviderError rethrown by
+  // the failover engine (err.truncated === true / 'truncated' in the message)
+  // OR as the aggregated all-providers-failed error (err.errors[] carrying it).
+  const isTruncation = (e) => !!(e && (e.truncated === true
+    || /truncated/.test(String(e.message || ''))
+    || (e.errors && e.errors.some((x) => /truncated/.test(String(x))))));
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       const r = await translateWithFailover(env, items, (k) => kvGet(env, k), (k, v) => kvPut(env, k, v), cfg);
       return r;
     } catch (e) {
       lastErr = e;
-      const truncated = e && e.errors && e.errors.some((x) => /truncated/.test(String(x)));
-      if (truncated) break; // splitting beats retrying a truncation
+      if (isTruncation(e)) break; // splitting beats retrying a truncation
     }
   }
   if (items.length >= SPLIT_MIN_CUES * 2) {
@@ -376,7 +444,7 @@ async function translateBatchRobust(env, items, cfg) {
   }
   // one last halving even below the comfortable split floor (v3 behaviour:
   // a 16–31-cue truncated batch still gets one chance to fit)
-  if (lastErr && lastErr.errors && lastErr.errors.some((x) => /truncated/.test(String(x))) && items.length >= SPLIT_MIN_CUES) {
+  if (isTruncation(lastErr) && items.length >= SPLIT_MIN_CUES) {
     const mid = Math.floor(items.length / 2);
     const a = await translateBatchRobust(env, items.slice(0, mid), cfg);
     const b = await translateBatchRobust(env, items.slice(mid), cfg);
@@ -443,6 +511,24 @@ async function publishDoneJob(env, jobId, siText, siToken, enText, enToken, extr
   return job;
 }
 
+/** v5.1: does a fetched subtitle actually carry its LABELLED language's script?
+ * LIVE-PROVEN necessary (Phase 3 live lab): TheSubtitleDB's "si" file for
+ * tt0468569 (The Dark Knight, id 7227064) is PURE ENGLISH — upstreams DO
+ * mislabel. ≥60% of meaningful lines must carry the target script, exactly
+ * like the translation validator. */
+function carriesScriptOfLang(text, lang) {
+  const scriptRe = scriptReOf(lang);
+  if (!scriptRe) return true; // unknown script — nothing to verify against
+  let meaningful = 0, ok = 0;
+  for (const c of parseSrtCues(text)) {
+    for (const ln of c.lines) {
+      const s = String(ln).replace(/[-–#\s.,!?'"…:;]/g, '');
+      if (s.length >= 2) { meaningful++; if (scriptRe.test(ln)) ok++; }
+    }
+  }
+  return meaningful === 0 || ok / meaningful >= 0.6;
+}
+
 /**
  * The one call behind GET /subtitles/:type/:id.json.
  * Returns {job} (done | translating | error), or {needsKey} / {notFound, hints}.
@@ -455,7 +541,6 @@ async function ensureSubtitleJob(env, ctx, params) {
   if (!imdb) return { badRequest: 'id must be an IMDb id like tt34890576 (use /api/resolve?title=… first)' };
   const season = type === 'series' ? clampInt(params.season, 0, 999) : 0;
   const episode = type === 'series' ? clampInt(params.episode, 0, 9999) : 0;
-  const titleHint = String(params.title || '').slice(0, 200);
   // v4.1: the target language (si default — v4 callers unchanged) + register override
   const lang = isKnownLang(params.lang) ? String(params.lang) : DEFAULT_LANG;
   const register = params.register === 'spoken' || params.register === 'formal' ? params.register : 'auto';
@@ -480,19 +565,37 @@ async function ensureSubtitleJob(env, ctx, params) {
       await releaseLock(env, jobId);
       return { job: existing };
     }
-    if (existing.status === 'error' && now - (existing.updatedAt || 0) < RESTART_ERROR_AFTER_MS) {
-      return { job: existing }; // don't hot-loop a failing upstream
+    // v5.1 AUTO-HEAL: a stored error job is only authoritative while it is
+    // FRESH (no-source 15 min / other failures 60 s) AND schemaVer >= 51 —
+    // the poisoned pre-5.1 no-source entries (no TTL, no schemaVer) are
+    // retried immediately instead of answering 404 forever.
+    if (existing.status === 'error' && !errorJobIsStale(existing, now)) {
+      return { job: existing };
     }
   }
 
-  // 2. v5 UNIFIED FLEET: human target-language files first — Sri Lankan
-  //    (piratelk/zoom/baiscope/subz) → OpenSubtitles/Stremio/TheSubtitleDB/
-  //    SubDL/Subsource — ranked, deduped, KV-cached per title for 6 h.
-  //    ZERO translation quota is ever spent when a human file exists.
+  // 2. v5.1 UNIFIED FLEET — ONE combined search for [target, English]:
+  //    the target language bucket feeds the human-first path, the English
+  //    bucket is the primary pivot — BOTH from a single KV-cached fleet pass
+  //    (v5.0 fired a separate 9-source search for EVERY pivot language and
+  //    blew Cloudflare's 50-subrequest cap — Phase 1's root cause of the lie).
   const extraHosts = env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [];
+  // v5.1: the Lankan search boxes need a title + year — resolve once via
+  // Cinemeta (KV-cached 30 days) when the caller passed none, so the lazy
+  // /sub/v5 start searches the same Lankan hits the listing found.
+  let titleHint = String(params.title || '').slice(0, 200);
+  let yearHint = String(params.year || '').slice(0, 4);
+  if (!titleHint || !yearHint) {
+    const meta = await metaOf(env, type, imdb);
+    if (meta) {
+      if (!titleHint) titleHint = String(meta.name || '').slice(0, 200);
+      if (!yearHint) yearHint = String(meta.year || '').slice(0, 4);
+    }
+  }
+  const wantOs = langInfo.osCode === 'eng' ? ['eng'] : [langInfo.osCode, 'eng'];
   const fleet = await searchHumanSubsCached(env, {
-    type, imdb, season, episode, title: titleHint,
-    wantOsCodes: [langInfo.osCode],
+    type, imdb, season, episode, title: titleHint, year: yearHint,
+    wantOsCodes: wantOs,
     subdlKey: String(params.subdlKey || '').trim(),
     subsourceKey: String(params.subsourceKey || '').trim(),
     fresh: !!params.fresh,
@@ -504,6 +607,13 @@ async function ensureSubtitleJob(env, ctx, params) {
       const siText = await fetchUpstreamSub(cand.url, { extraHosts });
       const cues = parseSrtCues(siText);
       if (cues.length < MIN_CUES) continue; // a stub file — try the next provider
+      // v5.1: upstream mislabel guard — a "Sinhala" file that is really
+      // English (LIVE-PROVEN on tt0468569) must never be published as Sinhala
+      if (!carriesScriptOfLang(siText, lang)) {
+        recordEvent('source', cand.provider, 'mislabel', null, 0,
+          'file labeled ' + langInfo.osCode + ' fails the script check — skipped, next candidate');
+        continue;
+      }
       await publishSrt(env, siText, { token: siToken, permanent: true });
       await kvPut(env, 'subjob:' + siToken, jobId);
       const job = {
@@ -521,23 +631,32 @@ async function ensureSubtitleJob(env, ctx, params) {
     } catch (e) { /* try the next provider */ }
   }
 
-  // 3. no human file in the target language → v5 MULTI-LANGUAGE PIVOT: the best
-  //    source file anywhere (English first — incl. TheSubtitleDB's Whisper
-  //    ai_transcribed files — then Hindi, the other Lankan language, Spanish,
-  //    French, Korean, Japanese), translated directly into the target.
+  // 3. no human file in the target language → v5.1 MULTI-LANGUAGE PIVOT on a
+  //    STRICT subrequest diet: English comes from the combined search above
+  //    (ZERO extra requests); the non-English pivots (hi, the other Lankan
+  //    language, es, fr, ko, ja) probe ONLY the fast global APIs —
+  //    TheSubtitleDB + the Stremio addon, 2 subrequests each — NEVER the 4
+  //    Lankan WP sites and NEVER the key-gated SubDL/Subsource. Total search
+  //    cost of a cold full pivot: 1 combined pass + ≤6 fast probes.
   const pivots = pivotCandidatesFor(lang);   // si → [en, hi, ta, es, fr, ko, ja]; ta → [en, hi, si, …]
   const chain = chainOf(env, lang);
   let chosen = null, sourceText = null, sourceLang = 'en', lastErr = null;
+  let searchFailures = [];                    // search legs that errored (infra)
+  let hadAnyHit = humanCandidates.length > 0; // any subtitle hit anywhere
   for (const srcLang of pivots) {
     const os = langOf(srcLang).osCode;
-    const srcFleet = os === langInfo.osCode ? fleet
+    // English (and the target itself, for the non-en target case) ride the
+    // combined search — zero extra subrequests
+    const srcFleet = wantOs.indexOf(os) >= 0
+      ? fleet
       : await searchHumanSubsCached(env, {
-        type, imdb, season, episode, title: titleHint, wantOsCodes: [os],
-        subdlKey: String(params.subdlKey || '').trim(),
-        subsourceKey: String(params.subsourceKey || '').trim(),
+        type, imdb, season, episode, title: '', wantOsCodes: [os],
+        fastOnly: true, // tsdb + stremio ONLY — the 50-subrequest budget guard
         fresh: !!params.fresh,
       });
+    if (srcFleet && Array.isArray(srcFleet.failed)) searchFailures = searchFailures.concat(srcFleet.failed);
     const hits = (srcFleet.byLang[os] || []).slice(0, 3);
+    if (hits.length) hadAnyHit = true;
     for (const hit of hits) {
       try {
         const text = await fetchUpstreamSub(hit.url, { extraHosts });
@@ -551,16 +670,30 @@ async function ensureSubtitleJob(env, ctx, params) {
     }
     if (chosen) break;
   }
+  const hints = [];
+  if (titleHint) hints.push({ provider: 'piratelk', url: 'https://piratelk.com/?s=' + encodeURIComponent(titleHint) });
+  hints.push({ provider: 'opensubtitles', url: 'https://rest.opensubtitles.org/search/imdbid-' + imdb.replace(/^tt/, '') + '/sublanguageid-sin' });
   if (!chosen) {
-    const hints = [];
-    if (titleHint) hints.push({ provider: 'piratelk', url: 'https://piratelk.com/?s=' + encodeURIComponent(titleHint) });
-    hints.push({ provider: 'opensubtitles', url: 'https://rest.opensubtitles.org/search/imdbid-' + imdb.replace(/^tt/, '') + '/sublanguageid-sin' });
-    const error = 'no subtitle source found in any language (' + pivots.map((l) => langOf(l).english).join(', ') + ')'
-      + (lastErr ? ' — last error: ' + String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 120) : '');
+    // v5.1 HONEST CLASSIFICATION (the end of the "no-source" lie):
+    //   · download-failed — hits WERE found (or a search leg errored: blocked
+    //     host, HTTP 4xx/5xx, timeout, subrequest cap) but no file could be
+    //     fetched and validated → preserve the exact scrubbed last error;
+    //   · no-source — ONLY when every search returned cleanly, nothing was
+    //     found anywhere, AND lastErr == null. Never a download/infra failure.
+    const failedAny = searchFailures.length > 0 || fleet.failed && fleet.failed.length > 0;
+    if (lastErr || failedAny || hadAnyHit) {
+      const why = lastErr
+        ? String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 160)
+        : (searchFailures[0] || (fleet.failed && fleet.failed[0]) || 'every candidate download failed').slice(0, 160);
+      const error = 'subtitle ' + (hadAnyHit ? 'sources found but every download failed' : 'search failed')
+        + ' — last error: ' + why;
+      return { notFound: true, errorCode: 'download-failed', error, hints };
+    }
+    const error = 'no subtitle source found in any language (' + pivots.map((l) => langOf(l).english).join(', ') + ')';
     return { notFound: true, errorCode: 'no-source', error, hints };
   }
   if (!chain.length) {
-    return { needsKey: 'No human subtitle exists for this title in ' + langInfo.english + ' yet, and no translation provider is configured. Set ONE of: wrangler secret put AZURE_TRANSLATOR_KEY (2M chars/month free), wrangler secret put GOOGLE_V3_KEY (500K chars/month free), wrangler secret put GEMINI_API_KEY, or add the [ai] binding (Workers AI).' };
+    return { needsKey: 'No human subtitle exists for this title in ' + langInfo.english + ' yet, and no translation provider is configured. Set ONE of: wrangler secret put AZURE_TRANSLATOR_KEY (2M chars/month free), wrangler secret put GOOGLE_V3_KEY (500K chars/month free), wrangler secret put GEMINI_API_KEY, add the [ai] binding (Workers AI) — or rely on the keyless google_gtx fallback (already active).' };
   }
 
   // the source .srt is fetched exactly once; entext:<jobId> holds it for the
@@ -617,6 +750,7 @@ async function resumeTranslationJob(env, jobId) {
   const enText = await kvGet(env, 'entext:' + jobId);
   if (!enText) {
     job.status = 'error';
+    job.errorCode = 'download-failed';
     job.error = 'cached source subtitle vanished (re-request with ?fresh=1) — without SUBS_KV bound, jobs do not survive isolate restarts';
     await putJob(env, job);
     return;
@@ -701,8 +835,11 @@ async function resumeTranslationJob(env, jobId) {
       await putJob(env, job).catch(() => {});
     }
   } catch (e) {
+    // v5.1: translation failures are provider failures — an HONEST code with
+    // the scrubbed error (never a "no-source"), auto-retried after 60 s.
     job.status = 'error';
-    job.error = String((e && e.message) || e);
+    job.errorCode = 'provider-failed';
+    job.error = String((e && e.message) || e).slice(0, 300);
     await putJob(env, job);
   } finally {
     clearInterval(heartbeat);
@@ -933,7 +1070,7 @@ async function translateDirectSub(env, ctx, srtText, opts) {
 }
 
 export {
-  PIPELINE_VERSION,
+  PIPELINE_VERSION, SCHEMA_VER, errorJobIsStale,
   jobIdOf, JOB_ID_RE, deterministicToken, getJob, putJob, kvGet, kvPut,
   acquireLock, releaseLock, heartbeatLock,
   cinemetaResolve, cinemetaMeta, flattenLikeAnantPlay, parseTsMs, buildPairedCues,

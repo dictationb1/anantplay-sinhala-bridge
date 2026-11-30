@@ -35,9 +35,10 @@ import {
   sourceFleet, pirateLkSourceSearch, zoomLkSourceSearch,
   baiscopeSourceSearch, subzLkSourceSearch, theSubtitleDbSearch, subsourceSearch,
 } from './sources.js';
-import { openSubsSearch, stremioOsSearch, subdlSearch, limits } from './lib.js';
+import { openSubsSearch, stremioOsSearch, subdlSearch, limits, budgetSnapshot } from './lib.js';
 import { groqConfigured } from './transcribe.js';
 import { ringEvents, ringLastFor, recordEvent, scrubSecrets, redactEnvSecrets, diagLimits } from './ring.js';
+import { sourceBreakerState } from './sources.js';
 
 /** The public adapter ids the dashboard/report use (the fleet's internal ids
  *  stay unchanged so every existing test and cache key keeps working). */
@@ -216,6 +217,11 @@ async function diagBody(env, request, url) {
       workers_ai: !!(env && env.AI && typeof env.AI.run === 'function'),
     },
     sources: sourceHealth(),
+    // v5.1: the LIVE subrequest accounting + the Lankan-source circuit breakers —
+    // the two numbers the "no-source" lie died on (Phase 1: the v5.0 pivot loop
+    // fired ~40 search requests and blew the 50-subrequest cap).
+    subrequests: budgetSnapshot(),
+    sourceBreakers: sourceBreakerState(),
     events: ringEvents(),
     limits: { ringCap: diagLimits().ringCap, sourceTimeoutMs: limits().sourceTimeoutMs },
     privacy: {

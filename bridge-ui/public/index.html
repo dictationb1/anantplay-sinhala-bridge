@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>සිංහල · தமிழ் උපසිරැසි පාලම</h1>
-  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5 — one URL, every device, Official AnantPlay unmodified</p>
+  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5.1 — one URL, every device, Official AnantPlay unmodified</p>
   <nav id="tabs" aria-label="sections">
     <button id="tabSetup" class="tab active" type="button">1 · සැකසුම · Setup</button>
     <button id="tabPre" class="tab" type="button">2 · පෙර-පරිවර්තනය · Pre-translate</button>
@@ -194,6 +194,31 @@
     <label class="reportLabel">වාර්තාව · The shareable Markdown report (paste into an AnantPlay GitHub issue)</label>
     <textarea id="reportOut" readonly rows="14" aria-label="Troubleshooting report"></textarea>
     <p id="reportMsg" class="msg" role="status"></p>
+  </section>
+
+  <section class="card">
+    <h2>▶ සජීවී ස්වයංක්‍රීය පරිවර්තන පරීක්ෂණය · Test Live Auto-Translate (End-to-End)</h2>
+    <p class="hint">The REAL production flow, on your live worker: resolve → list → lazy-start the
+      Sinhala auto-translation → poll <code>/sub/&lt;v5 token&gt;.srt</code> every 3 s inside Official
+      AnantPlay's exact 35 s HTTP-202 retry budget → on HTTP 200 show the first 5 real translated
+      Sinhala cues. Defaults to <i>The Matrix</i> (<code>tt0133093</code>) when the box is empty.</p>
+    <div class="grid">
+      <label>චිත්‍රපටය / IMDb id (defaults to The Matrix)
+        <input id="e2eQuery" placeholder="tt0133093 (blank = The Matrix)" autocomplete="off">
+      </label>
+    </div>
+    <div class="row">
+      <label class="chk"><input type="checkbox" id="e2eFresh"> Force fresh (<code>?fresh=1</code> — re-probe every source, ignore caches)</label>
+    </div>
+    <div class="row">
+      <button id="btnE2EAutoTranslate" class="primary" type="button">▶ Test Live Auto-Translate (End-to-End)</button>
+    </div>
+    <div id="e2eOut" class="result" hidden>
+      <p id="e2eTitle" class="line"></p>
+      <p id="e2eStatus" class="line" role="status"></p>
+      <ol id="e2eCues" class="cues"></ol>
+      <p id="e2eMsg" class="msg" role="status"></p>
+    </div>
   </section>
 </main>
 

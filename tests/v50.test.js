@@ -58,6 +58,9 @@ function mockV5(opts) {
           { IDSubtitleFile: '8', SubDownloadLink: 'https://dl.opensubtitles.org/en/download/sub/hindi.gz', SubLanguageID: 'hin', SubFileName: 'Pivot.Hindi.srt', SubFormat: 'srt', SubBad: '0', SubDownloadsCnt: '10' },
         ]), { status: 200 });
       }
+      // v5.1: the pivot fast path probes TheSubtitleDB + the Stremio addon ONLY
+      // (never OS legacy, never the Lankan WP sites) — the Hindi pivot fixture
+      // lives on the fast legs too.
       if (/imdbid-0222222/.test(url)) return new Response(JSON.stringify([]), { status: 200 }); // no sin/tam/eng either: the pivot movie
       return new Response(JSON.stringify([]), { status: 200 });
     }
@@ -74,6 +77,15 @@ function mockV5(opts) {
           { download_url: 'https://api.thesubtitledb.org/dl/human-eng.srt', release_name: 'Human.English.srt', format: 'srt', ai_transcribed: false },
         ] } }), { status: 200 });
       }
+      // tt0222222: one Hindi file on the FAST pivot legs (tsdb lang=hi) — v5.1
+      if (/tt0222222/.test(url) && /[?&]lang=hi/.test(url)) {
+        return new Response(JSON.stringify({ subtitles: { items: [
+          { download_url: 'https://api.thesubtitledb.org/dl/human-hin.srt', release_name: 'Human.Hindi.srt', format: 'srt', ai_transcribed: false },
+        ] } }), { status: 200 });
+      }
+      // v5.1: the pivot download itself (same-host /dl/ path — the tsdb branch
+      // must serve the bytes, not the default empty-JSON search answer)
+      if (/\/dl\/human-hin\.srt$/.test(url)) return new Response(HI_SRT, { status: 200 });
       // tt1111111: one human English file (the eng group for the ranking test)
       if (/tt1111111/.test(url) && /[?&]lang=en/.test(url)) {
         return new Response(JSON.stringify({ subtitles: { items: [
@@ -107,6 +119,7 @@ function mockV5(opts) {
     if (url.endsWith('/human-si.gz')) { spy.subs++; return new Response(gzipSync(Buffer.from(HUMAN_SI_SRT, 'utf8')), { status: 200 }); }
     if (url.endsWith('/hindi.gz')) { spy.subs++; return new Response(gzipSync(Buffer.from(HI_SRT, 'utf8')), { status: 200 }); }
     if (url.endsWith('/human-eng.srt')) { spy.subs++; return new Response(EN_SRT, { status: 200 }); }
+    if (url.endsWith('/human-hin.srt')) { spy.subs++; return new Response(HI_SRT, { status: 200 }); }
     if (url.endsWith('/ai-eng.srt')) { spy.subs++; return new Response(TSDB_AI_SRT, { status: 200 }); }
     if (url.indexOf('v3-cinemeta.strem.io') >= 0) {
       return new Response(JSON.stringify({ metas: [], meta: { name: 'Lab Movie', releaseInfo: '2026' } }), { status: 200 });
@@ -118,12 +131,12 @@ function mockV5(opts) {
 
 // ── §1 the manifest ───────────────────────────────────────────────────────────
 
-test('manifest: Stremio v3 shape — resources/types/idPrefixes/version 5.0.0', async () => {
+test('manifest: Stremio v3 shape — resources/types/idPrefixes/version 5.1.0', async () => {
   const m = manifestBody('https://x.example');
   assert.equal(m.resources[0], 'subtitles');
   assert.deepEqual(m.types, ['movie', 'series']);
   assert.deepEqual(m.idPrefixes, ['tt']);
-  assert.equal(m.version, '5.0.0');
+  assert.equal(m.version, '5.1.0');
   assert.ok(m.name && m.description.includes('සිංහල'));
   const res = await handleRequest(new Request(ORIGIN + '/manifest.json'), {});
   assert.equal(res.status, 200);
@@ -462,7 +475,7 @@ test('the ?lang= path: translating body now carries the deterministic sin entry'
 test('/health + /api/status: the v5 fields (sources, whisper, pivotOrder)', async () => {
   const m = mockV5();
   const h = await (await handleRequest(new Request(ORIGIN + '/health'), { SUBS_KV: kvMock(), GROQ_API_KEY: 'k' })).json();
-  assert.equal(h.version, '5.0.0');
+  assert.equal(h.version, '5.1.0');
   assert.equal(h.sources.length, 9);
   assert.equal(h.whisper.groq, true);
   assert.equal(h.whisper.workers_ai, false);

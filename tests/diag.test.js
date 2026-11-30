@@ -133,14 +133,14 @@ test('redactEnvSecrets: literal env values redacted; short lab placeholders unto
 
 // ── §3 GET /api/diag — the structured health body ───────────────────────────
 
-test('/api/diag: version 5.0.0 + runtime booleans + 9 adapters with the public ids', async () => {
+test('/api/diag: version 5.1.0 + runtime booleans + 9 adapters with the public ids', async () => {
   resetRing();
   const res = await handleRequest(new Request(ORIGIN + '/api/diag'), { SUBS_KV: kvMock() });
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   const j = await res.json();
   assert.equal(j.ok, true);
-  assert.equal(j.version, '5.0.0');
+  assert.equal(j.version, '5.1.0');
   assert.equal(j.runtime.kvBound, true);
   assert.equal(j.runtime.aiBound, false);
   assert.equal(j.runtime.storage, 'kv');

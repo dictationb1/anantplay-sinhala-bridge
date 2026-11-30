@@ -1,4 +1,4 @@
-# SETUP (EN) — AnantPlay Sinhala/Tamil Subtitle Bridge v5.0 (ONE URL)
+# SETUP (EN) — AnantPlay Sinhala/Tamil Subtitle Bridge v5.1 (ONE URL)
 
 **The whole setup is ONE URL pasted once into Official AnantPlay (v2.27.1+).** No fork, no
 companion app, no per-device configuration — Android Phone, Android TV, Fire TV, Windows and

@@ -34,7 +34,7 @@
  * Zero Node-only APIs: runs inside workerd and under node --test mocks alike.
  */
 
-import { SUBDL_UA } from './lib.js';
+import { SUBDL_UA, BROWSER_UA, noteFetchBudget } from './lib.js';
 import { LANGUAGES, langOf, isKnownLang, scriptReOf } from './languages.js';
 import { recordEvent } from './ring.js';
 
@@ -196,6 +196,7 @@ async function paTranslateCues(env, cfg, items, fetchImpl) {
   const send = slots.filter((s) => s.translate);
   for (let b = 0; b < send.length; b += PA_MAX_LINES_PER_REQ) {
     const slice = send.slice(b, b + PA_MAX_LINES_PER_REQ);
+    noteFetchBudget();
     const res = await f(paBaseOf(env) + '/v1/translateHtml', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json+protobuf', 'X-Goog-API-Key': key },
@@ -216,6 +217,101 @@ async function paTranslateCues(env, cfg, items, fetchImpl) {
   const byCue = new Map();
   for (const slot of slots) {
     const line = slot.translate ? String(slot.out || slot.line) : slot.line;
+    byCue.set(slot.cue, byCue.has(slot.cue) ? byCue.get(slot.cue) + '\n' + line : line);
+  }
+  const out = new Array(items.length);
+  for (let n = 0; n < items.length; n++) out[n] = byCue.has(items[n].i) ? byCue.get(items[n].i) : String(items[n].text || '');
+  return out;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v5.1 google_gtx — the KEYLESS automatic fallback (LIVE-PROVEN 2026-11-30).
+//   POST https://translate.googleapis.com/translate_a/t?client=gtx&sl=<src>&tl=<tgt>
+//   Content-Type: application/x-www-form-urlencoded, repeated q params
+//   → ["සිංහල පරිවර්තනය 1", "…2", …] — ONE JSON array answer per batch.
+// LIVE-VERIFIED (Phase 1, real requests): a 500-line batch answers HTTP 200 with
+// 500 real Sinhala strings; <i>/<b> tags, & and " survive; \u200D ZWJ sequences
+// come back verbatim (nothing is stripped on our side either); empty lines pass
+// through as ""; Tamil works the same way. The /translate_a/single endpoint gets
+// IP-captcha-walled sometimes ("Sorry…" HTML) — handled below as a hard failure.
+// Runs ONLY as the automatic fallback after translate-pa (which now REQUIRES a
+// key — live probe: 403 ACCESS_DENIED keyless) and after the keyed MT providers,
+// so a keyed deployment never depends on it. Its own 10-minute breaker trips on
+// ANY failure (the standard ProviderError path) — a blocked gtx can never stall
+// a job: the chain simply continues on gemini / workers_ai.
+// ─────────────────────────────────────────────────────────────────────────────
+
+const GTX_MAX_LINES_PER_REQ = 500;   // live-proven batch size
+const GTX_MAX_CHARS_PER_REQ = 30000; // conservative body cap
+const GTX_TIMEOUT_MS = 20000;
+
+function gtxConfigured() {
+  return true; // keyless by design — always available as the pa fallback
+}
+
+function gtxBaseOf(env) {
+  // Test/lab-only override (GOOGLE_GTX_BASE, loopback allowed) — same pattern.
+  const raw = String((env && env.GOOGLE_GTX_BASE) || '').trim();
+  if (raw) {
+    try {
+      const u = new URL(raw);
+      const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+      if ((u.protocol === 'https:' || loopback) && !u.username && !u.password) return u.origin;
+    } catch (e) { /* fall through */ }
+  }
+  return 'https://translate.googleapis.com';
+}
+
+/** items: [{i, text}] — one physical cue line per slot, exactly like pa:
+ * passthrough lines (empty / ♪ / [SFX] / (directions)) are never sent, so they
+ * stay byte-identical to the source (quota saved, lyrics preserved). */
+async function gtxTranslateCues(env, cfg, items) {
+  const tgt = String((cfg && cfg.targetLang) || 'si');
+  const src = sourceLangOf(cfg);
+  if (tgt === 'en') throw new ProviderError('google_gtx', 400, 'english-target job: the source file already is English');
+  const PASSTHROUGH_RE = /^(\s*|\u266a.*|\[.*\]|\(.*\))$/;
+  const slots = [];
+  for (const it of items) {
+    for (const ln of String(it.text || '').split('\n')) {
+      slots.push({ cue: it.i, line: ln, translate: !PASSTHROUGH_RE.test(ln) });
+    }
+  }
+  const send = slots.filter((s) => s.translate);
+  for (let b = 0; b < send.length; ) {
+    const slice = [];
+    let chars = 0;
+    while (b < send.length && slice.length < GTX_MAX_LINES_PER_REQ
+      && (chars + send[b].line.length <= GTX_MAX_CHARS_PER_REQ || slice.length === 0)) {
+      slice.push(send[b]);
+      chars += send[b].line.length + 1;
+      b++;
+    }
+    const body = new URLSearchParams();
+    for (const s of slice) body.append('q', s.line);
+    noteFetchBudget();
+    const res = await fetch(gtxBaseOf(env) + '/translate_a/t?client=gtx&sl=' + encodeURIComponent(src) + '&tl=' + encodeURIComponent(tgt), {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', 'User-Agent': BROWSER_UA },
+      signal: timeoutSignal(GTX_TIMEOUT_MS),
+      body: body.toString(),
+    });
+    if (!res.ok) {
+      const text = await res.text().catch(() => '');
+      throw new ProviderError('google_gtx', res.status, String(text).slice(0, 120), Number(res.headers.get('retry-after') || 0) * 1000);
+    }
+    const raw = await res.text().catch(() => '');
+    let j = null;
+    try { j = JSON.parse(raw); } catch (e) { j = null; }
+    // the [null,null] / captcha-HTML / shape-mismatch rejections (the endpoint
+    // answers 200 with an HTML "Sorry…" wall when it dislikes the caller's IP)
+    if (!Array.isArray(j) || j.length !== slice.length || j.some((t) => t === null || t === undefined)) {
+      throw new ProviderError('google_gtx', 502, 'bad gtx answer shape (' + (Array.isArray(j) ? j.length + ' answers for ' + slice.length + ' lines' : 'non-JSON' + (/<html/i.test(raw) ? ' (captcha page)' : '')) + ')');
+    }
+    for (let k = 0; k < slice.length; k++) slice[k].out = String(j[k]); // verbatim — ZWJ and tags untouched
+  }
+  const byCue = new Map();
+  for (const slot of slots) {
+    const line = slot.translate ? String(slot.out != null ? slot.out : slot.line) : slot.line;
     byCue.set(slot.cue, byCue.has(slot.cue) ? byCue.get(slot.cue) + '\n' + line : line);
   }
   const out = new Array(items.length);
@@ -283,6 +379,7 @@ async function azureTranslateCues(env, cfg, items) {
   const chunks = azureChunks(items);
   for (const chunk of chunks) {
     const body = chunk.map((it) => ({ Text: it.i + '|' + it.text }));
+    noteFetchBudget();
     const res = await fetch(azureBaseOf(env) + '/translate?api-version=3.0&from=' + encodeURIComponent(src) + '&to=' + encodeURIComponent(tgt) + '&textType=plain', {
       method: 'POST',
       headers: {
@@ -377,6 +474,7 @@ async function googleV3TranslateCues(env, cfg, items) {
   const out = new Array(items.length);
   const chunks = googleChunks(items);
   for (const chunk of chunks) {
+    noteFetchBudget();
     const res = await fetch(googleV3BaseOf(env) + '/language/translate/v2', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'User-Agent': SUBDL_UA },
@@ -470,6 +568,7 @@ async function geminiTranslateCues(env, cfg, items) {
     : buildTranslatePrompt(items.length, cfg && cfg.targetLang, cfg && cfg.sourceLang) + compactLines(items);
   let lastErr = null;
   for (const model of models) {
+    noteFetchBudget();
     const res = await fetch(geminiBaseOf(env) + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key, 'User-Agent': SUBDL_UA },
@@ -580,21 +679,28 @@ async function workersAiTranslateCues(env, cfg, items) {
 // ─────────────────────────────────────────────────────────────────────────────
 
 const PROVIDERS = {
-  pa: { configured: paConfigured, translate: paTranslateCues, label: 'translate-pa (Chrome, keyless)', kind: 'mt', langs: 'all' },
+  pa: { configured: paConfigured, translate: paTranslateCues, label: 'translate-pa (Chrome, key REQUIRED 2026)', kind: 'mt', langs: 'all' },
   azure: { configured: azureConfigured, translate: azureTranslateCues, label: 'Azure Translator F0', kind: 'mt', langs: 'all' },
   google_v3: { configured: googleV3Configured, translate: googleV3TranslateCues, label: 'Google Translation v2/v3', kind: 'mt' },
+  // v5.1: the keyless automatic fallback — LAST in the default chain so every
+  // keyed provider keeps running first (a keyed deployment never depends on
+  // it), while a completely keyless deployment gets it as its primary engine
+  // (LIVE-PROVEN 2026-11-30: 500-line batches, real Sinhala, ZWJ verbatim).
+  // pa failing (429/walled) still falls through azure/google_v3 → gemini →
+  // workers_ai → gtx with its own 10-minute breaker on ANY failure.
+  google_gtx: { configured: gtxConfigured, translate: gtxTranslateCues, label: 'google_gtx (keyless fallback)', kind: 'mt', langs: 'all' },
   gemini: { configured: geminiConfigured, translate: geminiTranslateCues, label: 'Gemini Flash (waterfall)', kind: 'llm' },
   workers_ai: { configured: workersAiConfigured, translate: workersAiTranslateCues, label: 'Workers AI (Llama 3.2)', kind: 'llm' },
 };
 
-const DEFAULT_CHAIN = 'pa,azure,google_v3,gemini,workers_ai';
+const DEFAULT_CHAIN = 'pa,azure,google_v3,gemini,workers_ai,google_gtx';
 
 /** Does this provider serve `lang`? `langs:'all'` covers every registry language
  * (azure: 156 languages, google_v2/v3: 189, pa: live-tested on our 18) — the map
  * exists so a future provider with gaps (e.g. Workers AI m2m100's NLLB-200 set)
  * can declare an explicit list and chainOf skips it per-language automatically. */
 const PROVIDER_LANGS = {
-  pa: 'all', azure: 'all', google_v3: 'all', gemini: 'all', workers_ai: 'all',
+  pa: 'all', azure: 'all', google_v3: 'all', google_gtx: 'all', gemini: 'all', workers_ai: 'all',
 };
 function providerServesLang(id, lang) {
   // pa never serves English-target jobs: the fetched source file already IS
@@ -685,13 +791,21 @@ async function translateWithFailover(env, items, kvGet, kvPut, cfg, now) {
       } catch (e) {
         const pe = e instanceof ProviderError ? e : new ProviderError(id, 502, String(e && e.message ? e.message : e));
         errors.push(id + ': ' + pe.status + ' ' + pe.message);
+        // v5.1: a TRUNCATED answer (LLM output limit) is a batch-size problem,
+        // not a provider-health problem — failover cannot fix it (the next
+        // provider would just answer differently-shaped text) while SPLITTING
+        // the batch fixes it deterministically. Rethrow so the caller's split
+        // logic runs (v5.0 behaviour preserved; gtx never sees oversized batches).
+        if (/truncated/.test(pe.message)) throw pe;
         // v4.1: translate-pa is UNDOCUMENTED — ANY 4xx/5xx must trip its 10-minute
         // breaker immediately (no retry, no hammering a walled endpoint); the next
-        // provider in the chain (azure → google_v3 → gemini → workers_ai) takes the
-        // batch. For the documented providers only a quota 429 trips the breaker;
-        // transient 5xx keeps the single in-provider retry below.
-        const paTripsNow = id === 'pa' && pe.status >= 400;
-        if (pe.quota || paTripsNow) {
+        // provider in the chain (azure → google_v3 → gtx → gemini → workers_ai) takes the
+        // batch. v5.1: google_gtx gets the SAME treatment (also undocumented, also
+        // IP-walled sometimes — a blocked gtx must cost ONE request, then stay off
+        // for 10 minutes). For the documented providers only a quota 429 trips the
+        // breaker; transient 5xx keeps the single in-provider retry below.
+        const tripsNow = (id === 'pa' || id === 'google_gtx') && pe.status >= 400;
+        if (pe.quota || tripsNow) {
           await tripBreaker(kvPut, id, now);
           recordEvent('provider', id, 'tripped', pe.status, 0, 'circuit breaker open 10 min');
           break; // failover immediately — the next provider takes the batch
@@ -716,4 +830,6 @@ export {
   breakerRemaining, tripBreaker, utcDate, sourceLangOf, unwrapNumbered,
   paTranslateCues, azureTranslateCues, googleV3TranslateCues, geminiTranslateCues, workersAiTranslateCues,
   buildTranslatePrompt, escapeForPa, unescapeFromPa, paConfigured, paKeyOf, paEnabled,
+  // v5.1: the keyless fallback provider
+  gtxTranslateCues, gtxConfigured, gtxBaseOf,
 };

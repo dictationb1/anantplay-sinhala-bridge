@@ -526,6 +526,20 @@
       L.push('## Error shown by Official AnantPlay (user-entered)');
       userError.split('\n').forEach(function (ln) { L.push('> ' + ln); });
     }
+    // v5.1: the live auto-translate E2E result, when it was run
+    if (lastE2E) {
+      L.push('');
+      L.push('## Live auto-translate E2E test (Tab 4, 1-tap)');
+      if (lastE2E.ok) {
+        L.push('- Input: ' + lastE2E.input + ' → ' + lastE2E.imdb + (lastE2E.fresh ? ' (forced fresh)' : ''));
+        L.push('- **PASS ✓ — Sinhala ready in ' + lastE2E.seconds + ' s (' + lastE2E.cues + ' cues, source: ' + lastE2E.source + ')**');
+        L.push('- First cues:');
+        (lastE2E.firstCues || []).forEach(function (c) { L.push('  - `' + c.ts + '` ' + c.text); });
+      } else {
+        L.push('- Input: ' + lastE2E.input + (lastE2E.imdb ? ' → ' + lastE2E.imdb : '') + (lastE2E.fresh ? ' (forced fresh)' : ''));
+        L.push('- **FAIL ✗ — ' + lastE2E.error + '**');
+      }
+    }
     L.push('');
     L.push('---');
     L.push('Privacy: no API keys, tokens or IP addresses are included in this report.');
@@ -534,6 +548,129 @@
   }
 
   $('btnDiagRefresh').addEventListener('click', function () { loadDiag(null); });
+
+  // ── v5.1: the 1-Tap LIVE Auto-Translate End-to-End test (Tab 4) ─────────────
+  // The REAL production flow on the live worker: resolve → listing → the sin
+  // auto-translated /sub/<v5 token>.srt → poll every 3 s inside Official
+  // AnantPlay's exact 35 s HTTP-202 retry budget → on 200 render the first 5
+  // REAL translated Sinhala cues. textContent ONLY — no HTML injection sinks anywhere.
+  var lastE2E = null; // embedded into buildReport() by the Copy button
+
+  function e2ePickSinAuto(j) {
+    var subs = (j && j.subtitles) || [];
+    for (var i = 0; i < subs.length; i++) {
+      var s = subs[i];
+      if (s && s.lang === 'sin' && /auto-translated/i.test(String(s.subtitleFileName || '')) && s.url) return s;
+    }
+    for (var k = 0; k < subs.length; k++) {
+      if (subs[k] && subs[k].lang === 'sin' && subs[k].url) return subs[k];
+    }
+    return null;
+  }
+
+  function e2eCuesOf(srtText) {
+    var cues = [];
+    var blocks = String(srtText || '').replace(/\r\n/g, '\n').split(/\n\n+/);
+    for (var i = 0; i < blocks.length && cues.length < 5; i++) {
+      var lines = blocks[i].split('\n').filter(function (l) { return l.trim() !== ''; });
+      var at = lines.findIndex(function (l) { return l.indexOf('-->') >= 0; });
+      if (at < 0) continue;
+      cues.push({ ts: lines[at].trim(), text: lines.slice(at + 1).join(' ') });
+    }
+    return cues;
+  }
+
+  function e2eCountCues(srtText) {
+    var n = 0;
+    String(srtText || '').split(/\n\n+/).forEach(function (b) {
+      if (b.indexOf('-->') >= 0) n++;
+    });
+    return n;
+  }
+
+  function testLiveAutoTranslate() {
+    var raw = ($('e2eQuery').value || '').trim();
+    var fresh = !!($('e2eFresh').checked);
+    var out = $('e2eOut'), title = $('e2eTitle'), status = $('e2eStatus'), list = $('e2eCues'), msg = $('e2eMsg');
+    out.hidden = false;
+    title.textContent = '';
+    status.textContent = '';
+    clearList(list);
+    msg.textContent = '';
+    lastE2E = null;
+    var t0 = Date.now();
+    var elapsed = function () { return ((Date.now() - t0) / 1000).toFixed(1); };
+
+    // 1. resolve the input (tt id passes through; anything else via /api/resolve)
+    var resolveP = /^tt\d{4,10}$/.test(raw)
+      ? Promise.resolve({ imdb: raw, name: raw })
+      : fetch('/api/resolve?title=' + encodeURIComponent(raw)).then(function (r) { return r.json(); });
+    var imdb = null;
+    resolveP.then(function (rj) {
+      if (!rj || !rj.ok || !/^tt\d{4,10}$/.test(rj.imdb || '')) {
+        throw new Error('cannot resolve "' + raw + '" — type a movie title or tt… id');
+      }
+      imdb = rj.imdb;
+      // 2. the listing (the pure path AnantPlay itself calls)
+      status.textContent = '1/3 ලැයිස්තුව ලබා ගනිමින්… · fetching /subtitles/movie/' + imdb + '.json …';
+      return fetch('/subtitles/movie/' + imdb + '.json').then(function (r) { return r.json(); });
+    }).then(function (j) {
+      // 3. pick the Sinhala auto-translated entry
+      var auto = e2ePickSinAuto(j);
+      if (!auto) throw new Error('no Sinhala entry in the listing (job state: ' + ((j && j.subtitles && j.subtitles.length) || 0) + ' entries) — the title may be a provable no-source, retry with Force fresh');
+      title.textContent = 'E2E: ' + (raw || imdb) + ' → ' + auto.subtitleFileName;
+      status.textContent = '2/3 ස්වයංක්‍රීය පරිවර්තනය අරඹමින්… · polling ' + (fresh ? 'FRESH ' : '') + 'every 3 s (AnantPlay 35 s budget)…';
+      var url = auto.url + (fresh ? '?fresh=1' : '');
+      // 4. poll ≤ 35 s (the exact AnantPlay +10s/+25s retry contract)
+      var attempts = 12; // 12 × 3 s = 36 s — the budget edge
+      var poll = function () {
+        return fetch(url).then(function (r) {
+          if (r.status === 200) {
+            return r.text().then(function (text) {
+              var secs = elapsed();
+              var cues = e2eCuesOf(text);
+              var n = e2eCountCues(text);
+              var src = r.headers.get('X-Sub-Source') || 'auto-translated';
+              if (!n || !cues.length) throw new Error('HTTP 200 but the body is not a .srt (' + n + ' cues)');
+              status.textContent = 'PASS ✓ — Sinhala ready in ' + secs + 's (' + n + ' cues, source: ' + src + ')';
+              clearList(list);
+              cues.forEach(function (c) {
+                list.appendChild(el('li', null, c.ts + '  ·  ' + c.text));
+              });
+              msg.textContent = '3/3 · the first 5 real translated Sinhala cues are shown above — textContent only.';
+              lastE2E = { input: raw || imdb, imdb: imdb, ok: true, seconds: secs, cues: n, source: src, fresh: fresh, firstCues: cues };
+              if (lastDiag) $('reportOut').value = buildReport(lastDiag);
+            });
+          }
+          if (r.status === 202) {
+            status.textContent = '202 translating · ' + elapsed() + 's elapsed · Retry-After ' + (r.headers.get('Retry-After') || '8') + 's (the exact AnantPlay contract)';
+            if (--attempts <= 0) {
+              throw new Error('still HTTP 202 after 35 s — the translation did not land inside AnantPlay\'s retry budget (check /api/diag → providers)');
+            }
+            return new Promise(function (res) { setTimeout(res, 3000); }).then(poll);
+          }
+          // an honest v5.1 error: the real code + message from the JSON body
+          return r.text().then(function (text) {
+            var ej = null; try { ej = JSON.parse(text); } catch (e) { /* plain text */ }
+            var code = (ej && ej.errorCode) || ('HTTP ' + r.status);
+            var emsg = (ej && ej.error) || String(text).slice(0, 160);
+            throw new Error('FAIL ✗ — ' + code + ': ' + emsg);
+          });
+        });
+      };
+      return poll();
+    }).catch(function (e) {
+      var m = String((e && e.message) || e);
+      status.textContent = 'FAIL ✗ — ' + m;
+      lastE2E = { input: raw || imdb || '?', imdb: imdb || null, ok: false, error: m, fresh: fresh };
+      if (lastDiag) $('reportOut').value = buildReport(lastDiag);
+    });
+  }
+
+  $('btnE2EAutoTranslate').addEventListener('click', function () {
+    if (!$('e2eQuery').value.trim()) $('e2eQuery').value = 'tt0133093'; // The Matrix default
+    testLiveAutoTranslate();
+  });
 
   $('btnDiagRun').addEventListener('click', function () {
     var q = ($('diagQuery').value || '').trim();

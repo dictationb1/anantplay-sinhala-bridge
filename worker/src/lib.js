@@ -39,11 +39,23 @@ const DEFAULT_ALLOWED_HOSTS = [
   'subz.lk',
   'thesubtitledb.org',
   'subsource.net',
+  // v5.1 LIVE-PROVEN download redirect targets (2026-11-30 curl -iL probes,
+  // Phase 1): api.thesubtitledb.org/get/<id> answers 302 → files.thesubtitledb.org
+  // (the real subtitle CDN), OpenSubtitles legacy SubDownloadLinks live on
+  // dl.opensubtitles.org (.gz), SubDL zips on dl.subdl.com. All already matched
+  // by the parent-domain suffix rule above — listed EXPLICITLY so a future
+  // tightenning of that rule can never silently re-break the downloads.
+  'files.thesubtitledb.org',
+  'dl.opensubtitles.org',
+  'dl.subdl.com',
 ];
 
-/** v5: every human-source search leg is bounded to 4 s (the whole listing must
- * answer well inside the addon poll budget; Promise.allSettled gathers them). */
-const SOURCE_TIMEOUT_MS = 4000;
+/** v5: every human-source search leg is bounded (the whole listing must answer
+ * well inside the addon poll budget; Promise.allSettled gathers them).
+ * v5.1: tightened 4000 → 2500 ms — a live-probed slow Lankan site (piratelk
+ * answered 3.15 s) must never add seconds to every listing; anything slower
+ * trips the per-source circuit breaker instead of stalling the fleet. */
+const SOURCE_TIMEOUT_MS = 2500;
 
 /** A browser-style UA for the HTML sources (piratelk/zoom.lk/baiscope/subz.lk
  * WordPress front-ends reject non-browser agents far more often than APIs). */
@@ -69,6 +81,7 @@ async function robotsDisallowsAll(url, fetchImpl) {
   let disallow = false;
   try {
     const f = fetchImpl || fetch;
+    noteFetchBudget();
     const res = await f(u.origin + '/robots.txt', {
       headers: { 'User-Agent': BROWSER_UA },
       redirect: 'manual',
@@ -90,6 +103,98 @@ async function robotsDisallowsAll(url, fetchImpl) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
+// v5.1 language normalization (LIVE-PROVEN upstream spellings, Phase 1)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** OpenSubtitles ISO-639-2B → our osCode, for the spellings the upstreams
+ * actually print. Sources observed live (2026-11-30):
+ *   · Stremio OS addon `lang`: 2B codes — ger, ell, fin, hrv, fre, ita, pob,
+ *     rus, spa, swe, dan, por, cze, nld, per, pol, ron, srp, tur, ara, ind, hun …
+ *   · full English names appear on SubDL (`"english"`, `"sinhala"`, …).
+ * Anything unmappable returns '' — NEVER a guessed default. */
+const OS_2B_ALIASES = {
+  ger: 'ger', deu: 'ger', fre: 'fre', fra: 'fre', dut: 'dut', nld: 'dut',
+  chi: 'chi', zho: 'chi', cze: 'cze', ces: 'cze', rum: 'rum', ron: 'rum',
+  per: 'per', fas: 'per', slo: 'slo', slk: 'slo', may: 'may', msa: 'may',
+  scc: 'scc', srp: 'scc', alb: 'alb', sqi: 'alb', arm: 'arm', hye: 'arm',
+  baq: 'baq', eus: 'baq', bur: 'bur', mya: 'bur', geo: 'geo', kat: 'geo',
+  ice: 'ice', isl: 'ice', mac: 'mac', mkd: 'mac', wel: 'wel', cym: 'wel',
+  gre: 'gre', ell: 'gre', pob: 'pob', ptb: 'pob', por: 'por', spa: 'spa',
+  ita: 'ita', rus: 'rus', swe: 'swe', dan: 'dan', fin: 'fin', hrv: 'hrv',
+  tur: 'tur', hun: 'hun', pol: 'pol', nld_nl: 'dut', ara: 'ara', ind: 'ind',
+  jpn: 'jpn', kor: 'kor', hin: 'hin', tam: 'tam', sin: 'sin', eng: 'eng',
+  tha: 'tha', vie: 'vie', ukr: 'ukr', heb: 'heb', ben: 'ben', mal: 'mal',
+};
+
+/** Full English language names (SubDL / Subsource spellings) → osCode. */
+const LANG_NAME_ALIASES = {
+  english: 'eng', sinhala: 'sin', sinhalese: 'sin', tamil: 'tam', hindi: 'hin',
+  spanish: 'spa', french: 'fre', german: 'ger', italian: 'ita', russian: 'rus',
+  portuguese: 'por', brazilian: 'pob', dutch: 'dut', greek: 'gre', swedish: 'swe',
+  danish: 'dan', finnish: 'fin', norwegian: 'nor', croatian: 'hrv', serbian: 'scc',
+  czech: 'cze', polish: 'pol', turkish: 'tur', hungarian: 'hun', hebrew: 'heb',
+  arabic: 'ara', persian: 'per', farsi: 'per', urdu: 'urd', bengali: 'ben',
+  malayalam: 'mal', burmese: 'bur', georgian: 'geo', armenian: 'arm',
+  basque: 'baq', albanian: 'alb', macedonian: 'mac', welsh: 'wel', icelandic: 'ice',
+  indonesian: 'ind', malay: 'may', thai: 'tha', vietnamese: 'vie', ukrainian: 'ukr',
+  japanese: 'jpn', korean: 'kor', chinese: 'chi', mandarin: 'chi', romanian: 'rum',
+  bulgarian: 'bul', slovak: 'slo', esperanto: 'epo', mongolian: 'mon',
+};
+
+/** ISO-639-1 two-letter → our osCode. */
+const ISO1_ALIASES = {
+  en: 'eng', si: 'sin', ta: 'tam', hi: 'hin', es: 'spa', fr: 'fre', de: 'ger',
+  it: 'ita', ru: 'rus', pt: 'por', nl: 'dut', el: 'gre', sv: 'swe', da: 'dan',
+  fi: 'fin', no: 'nor', hr: 'hrv', sr: 'scc', cs: 'cze', pl: 'pol', tr: 'tur',
+  hu: 'hun', he: 'heb', ar: 'ara', fa: 'per', ur: 'urd', bn: 'ben', ml: 'mal',
+  my: 'bur', ka: 'geo', hy: 'arm', eu: 'baq', sq: 'alb', mk: 'mac', cy: 'wel',
+  is: 'ice', id: 'ind', ms: 'may', th: 'tha', vi: 'vie', uk: 'ukr', ja: 'jpn',
+  ko: 'kor', zh: 'chi', ro: 'rum', bg: 'bul', sk: 'slo', eo: 'epo', mn: 'mon',
+};
+
+/** Normalize ANY upstream language spelling to our OpenSubtitles osCode:
+ * ISO-639-1 ("en"), ISO-639-2B/2T ("eng"/"ger"/"deu"), full English names
+ * ("english"), case-insensitive. Returns '' when unmappable — the caller then
+ * treats the hit as un-bucketable (NEVER as a guessed language). */
+function normalizeAnyLang(raw) {
+  const s = String(raw == null ? '' : raw).trim().toLowerCase();
+  if (!s) return '';
+  if (LANG_NAME_ALIASES[s]) return LANG_NAME_ALIASES[s];
+  if (OS_2B_ALIASES[s]) return OS_2B_ALIASES[s];
+  if (ISO1_ALIASES[s]) return ISO1_ALIASES[s];
+  // e.g. "EN"-tagged rows or "en-US" → try the primary subtag
+  const primary = s.split(/[-_]/)[0];
+  if (primary && primary !== s) return normalizeAnyLang(primary);
+  return '';
+}
+
+/** v5.1 SubDL language normalizer (the sources.js:411 / lib.js:704 "english →
+ * sin" poisoning fix, Phase 1). The real SubDL API answers with FULL names
+ * ("english", "sinhala", …) or 2-letter/uppercase codes ("EN", "SI", "TA").
+ * `requestedCode` is the osCode the caller ASKED SubDL for — the ONLY honest
+ * fallback. An unknown spelling is returned as '' so it can never be mislabeled
+ * 'sin'. */
+function normalizeSubdlLang(raw, requestedCode) {
+  const n = normalizeAnyLang(raw);
+  if (n) return n;
+  const req = String(requestedCode || '').toLowerCase();
+  return /^[a-z]{3}$/.test(req) ? req : '';
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// v5.1 subrequest budget accounting
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Cloudflare allows 50 subrequests per invocation (free tier). Every outbound
+ * fetch() the bridge issues is counted here so /api/diag can report the REAL
+ * number and the pivot engine can stay provably ≤ 25 on a cold full-movie
+ * translation. Isolate-scoped (exactly the scope the cap applies to). */
+const budget = { n: 0 };
+function noteFetchBudget() { budget.n++; }
+function budgetSnapshot() { return { used: budget.n, cap: 50, target: 25 }; }
+function resetBudgetForTest() { budget.n = 0; }
+
+// ─────────────────────────────────────────────────────────────────────────────
 // shared helpers (exported for tests via `export`)
 // ─────────────────────────────────────────────────────────────────────────────
 
@@ -103,6 +208,11 @@ async function sha256Hex(data) {
   const d = typeof data === 'string' ? new TextEncoder().encode(data) : new Uint8Array(data);
   const h = await crypto.subtle.digest('SHA-256', d);
   return hexOf(new Uint8Array(h));
+}
+
+/** Test hook: clear the isolate-global robots.txt cache (hermetic suites). */
+function resetRobotsCacheForTest() {
+  robotsCache.clear();
 }
 
 /** True when bytes start with the gzip magic 1f 8b. */
@@ -376,6 +486,7 @@ async function fetchPinnedPage(rawUrl, headers, timeoutMs) {
   let url = first;
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     if (!hopOk(url)) throw new Error('blocked redirect hop: ' + url.hostname);
+    noteFetchBudget();
     const res = await fetch(url.toString(), {
       headers: headers || { 'User-Agent': BROWSER_UA },
       redirect: 'manual',
@@ -405,6 +516,7 @@ async function safeFetchBytes(rawUrl, opts) {
   const maxBytes = o.maxBytes || MAX_UPSTREAM_BYTES;
   let url = assertSafeUpstreamUrl(rawUrl, o);
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    noteFetchBudget();
     const res = await fetch(url.toString(), {
       headers,
       redirect: 'manual',
@@ -589,39 +701,59 @@ async function openSubsSearch(imdb, season, episode, lang, langs, env, timeoutMs
   // SubOs.java:43-49: the server only answers the canonical form directly — imdb digits
   // with 'tt' stripped, zero-padded to 7 (anything else 302s to it, which a manual-redirect
   // fetch would silently turn into an empty result — the v2.1 latent bug this fixes).
+  // v5.1 LIVE-PROVEN (2026-11-30): rest.opensubtitles.org answers
+  //   GET /search/imdbid-0133093/sublanguageid-sin,tam,eng  → HTTP 400
+  //     "multiple values per parameter are not supported"
+  //   GET /search/imdbid-0133093/sublanguageid-eng          → HTTP 200 (73 rows)
+  // So the comma form is GONE: exactly like AnantPlay's SubOs.java, ONE
+  // sublanguageid-<code> per request; the wanted codes run in parallel and the
+  // results are merged (sorted by downloads, like SubOs.java:92-95).
   const digits = String(imdb || '').replace(/^tt/i, '').replace(/\D/g, '');
   if (!digits || digits.length > 9) return [];
-  let url = osRestBase(env) + '/search/imdbid-' + digits.padStart(7, '0');
-  const want = langs && langs.length ? langs : ['sin', 'eng'];
-  url += '/sublanguageid-' + want.join(',');
-  if (season) url += '/season-' + season;
-  if (episode && episode > 0) url += '/episode-' + episode;
-  // v5.1: every redirect hop re-validated (same-host https only) + capped read
-  const res = await fetchPinnedPage(url, { 'User-Agent': OS_UA, 'Accept': 'application/json' }, timeoutMs || UPSTREAM_TIMEOUT_MS);
-  if (env && typeof env.__diagSink === 'function') { try { env.__diagSink('rest.opensubtitles.org', res.status); } catch (e) { /* diag only */ } }
-  if (!res.ok) return [];
-  let arr;
-  try { arr = JSON.parse(await readPageText(res)); } catch (e) { return []; }
-  if (!Array.isArray(arr)) return [];
-  const out = arr
-    .filter((r) => r && r.SubDownloadLink && String(r.SubBad || '0') !== '1'
-      && (!r.SubFormat || String(r.SubFormat).toLowerCase() === 'srt'))
-    .map((r) => ({
-      provider: 'opensubtitles',
-      id: String(r.IDSubtitleFile || ''),
-      // legacy links come http://; https works on the same host. A LOOPBACK http link
-      // stays http (the Live Verification Lab's fixture mirror — fetchUpstreamSub's
-      // documented lab-override path); production links are always upgraded.
-      url: String(r.SubDownloadLink || '').replace(/^http:\/\//i, (m, off, s) =>
-        /:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/)/.test(s) ? m : 'https://'),
-      lang: r.SubLanguageID || r.ISO639 || 'en',
-      release: r.MovieReleaseName || r.SubFileName || '',
-      fileName: r.SubFileName || '',
-      format: 'srt',
-      hearingImpaired: !!(r.SubHearingImpaired && String(r.SubHearingImpaired) === '1'),
-      downloads: Number(r.SubDownloadsCnt || 0),
-    }))
-    .filter((r) => r.url);
+  const want = (langs && langs.length ? langs : ['sin', 'eng']).map(String).filter(Boolean);
+  if (!want.length) return [];
+  const base = osRestBase(env);
+  const oneLang = async (os) => {
+    let url = base + '/search/imdbid-' + digits.padStart(7, '0') + '/sublanguageid-' + encodeURIComponent(os);
+    if (season) url += '/season-' + season;
+    if (episode && episode > 0) url += '/episode-' + episode;
+    // v5.1: every redirect hop re-validated (same-host https only) + capped read
+    const res = await fetchPinnedPage(url, { 'User-Agent': OS_UA, 'Accept': 'application/json' }, timeoutMs || UPSTREAM_TIMEOUT_MS);
+    if (env && typeof env.__diagSink === 'function') { try { env.__diagSink('rest.opensubtitles.org', res.status); } catch (e) { /* diag only */ } }
+    if (!res.ok) return [];
+    let arr;
+    try { arr = JSON.parse(await readPageText(res)); } catch (e) { return []; }
+    if (!Array.isArray(arr)) return [];
+    return arr
+      .filter((r) => r && r.SubDownloadLink && String(r.SubBad || '0') !== '1'
+        && (!r.SubFormat || String(r.SubFormat).toLowerCase() === 'srt'))
+      .map((r) => ({
+        provider: 'opensubtitles',
+        id: String(r.IDSubtitleFile || ''),
+        // legacy links come http://; https works on the same host. A LOOPBACK http link
+        // stays http (the Live Verification Lab's fixture mirror — fetchUpstreamSub's
+        // documented lab-override path); production links are always upgraded.
+        url: String(r.SubDownloadLink || '').replace(/^http:\/\//i, (m, off, s) =>
+          /:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/)/.test(s) ? m : 'https://'),
+        lang: r.SubLanguageID || r.ISO639 || 'en',
+        release: r.MovieReleaseName || r.SubFileName || '',
+        fileName: r.SubFileName || '',
+        format: 'srt',
+        hearingImpaired: !!(r.SubHearingImpaired && String(r.SubHearingImpaired) === '1'),
+        downloads: Number(r.SubDownloadsCnt || 0),
+      }))
+      .filter((r) => r.url);
+  };
+  const settled = await Promise.allSettled(want.map((os) => oneLang(os)));
+  const out = [];
+  let okCount = 0;
+  for (const s of settled) {
+    if (s.status === 'fulfilled') { okCount++; out.push(...s.value); }
+  }
+  // EVERY language request rejected → this is a real search ERROR (timeout,
+  // 5xx, network) — rethrow so the caller records it honestly. A PARTIAL
+  // failure keeps the merged results (the surviving languages still count).
+  if (!okCount && settled.length) throw settled[0].reason;
   out.sort((a, b) => (b.downloads || 0) - (a.downloads || 0)); // SubOs.java:92-95
   return out.slice(0, 40);
 }
@@ -660,12 +792,16 @@ async function stremioOsSearch(type, imdb, season, episode, langs, env, timeoutM
   try { j = JSON.parse(await readPageText(res)); } catch (e) { j = null; }
   const arr = j && Array.isArray(j.subtitles) ? j.subtitles : [];
   return arr
-    .filter((s) => s && s.url && want.indexOf(String(s.lang || '')) >= 0)
+    // v5.1: `s.lang` is normalized case-insensitively across ISO-639-1
+    // ("en"), ISO-639-2B/2T ("eng"/"ger"/"deu") and full names ("english") —
+    // LIVE-PROVEN spelling zoo of the addon (Phase 1: tt0133093 answers
+    // ger/ell/fin/hrv/fre/ita/pob/rus/spa/swe/dan/por; tt0468569 adds eng).
+    .filter((s) => s && s.url && want.indexOf(normalizeAnyLang(s.lang)) >= 0)
     .map((s) => ({
       provider: 'stremio-opensubtitles',
       id: String(s.id || ''),
       url: String(s.url).replace(/^http:\/\//i, 'https://'),
-      lang: String(s.lang || ''),
+      lang: normalizeAnyLang(s.lang) || String(s.lang || ''),
       release: s.subtitleFileName || s.movieReleaseName || '',
       fileName: s.subtitleFileName || '',
       format: 'srt',
@@ -687,6 +823,7 @@ async function subdlSearch(imdb, season, episode, lang, apiKey, langs, timeoutMs
   } else {
     q.set('type', 'movie');
   }
+  noteFetchBudget();
   const res = await fetch('https://api.subdl.com/api/v1/subtitles?' + q.toString(), {
     headers: { 'User-Agent': SUBDL_UA },
     redirect: 'manual',
@@ -702,7 +839,11 @@ async function subdlSearch(imdb, season, episode, lang, apiKey, langs, timeoutMs
     id: String(s.id || ''),
     // .zip download — fetched server-side
     url: s.url ? (/^https?:\/\//.test(s.url) ? s.url : 'https://dl.subdl.com' + s.url) : '',
-    lang: s.language ? String(s.language).toLowerCase() : 'si',
+    // v5.1: the raw upstream spelling PASSES THROUGH — SubDL answers with full
+    // names ("english", "sinhala") or 2-letter codes ("EN", "SI"), so the honest
+    // mapping happens in sources.js via normalizeSubdlLang(raw, requestedOs).
+    // NEVER a 'si' default here (the v5.0 "english → sin" poisoning bug).
+    lang: s.language != null ? String(s.language) : '',
     release: s.release_name || s.name || '',
     fileName: s.release_name || s.name || '',
     format: 'srt',
@@ -830,4 +971,7 @@ export {
   openSubsSearch, stremioOsSearch, osRestBase, subdlSearch, pirateLkSearch, decompressAny, fetchUpstreamSub,
   robotsDisallowsAll, parseVttCues, msToSrtTs, b64urlEncode, b64urlDecode, encodeV5Token, decodeV5Token,
   JSON_HEADERS, SRT_HEADERS, json, b64ToBytes, limits,
+  // v5.1: language normalization + the subrequest budget
+  normalizeAnyLang, normalizeSubdlLang, noteFetchBudget, budgetSnapshot, resetBudgetForTest,
+  resetRobotsCacheForTest,
 };
