@@ -63,16 +63,30 @@ const UP_ZIP = 'https://dl.subdl.com/subtitle/12345.zip';
 // ── 2. dynamic catalogs (live origin, zero YOUR-HOST, real AnantPlay shapes) ──
 {
   const cat = catalogRoutes(new URL('https://bridge.example'));
-  check('index.json has BOTH sites and deeplinks sources',
-    cat['/index.json'].sources.length === 2 && cat['/index.json'].sources.some(s => s.type === 'sites') && cat['/index.json'].sources.some(s => s.type === 'deeplinks'));
+  check('index.json has bridge sites + deeplinks AND the Sri Lanka TV sources (4 total)',
+    cat['/index.json'].sources.length === 4 && cat['/index.json'].sources.some(s => s.type === 'sites') && cat['/index.json'].sources.some(s => s.type === 'deeplinks') && cat['/index.json'].sources.some(s => s.type === 'playlist'));
   const res = await handleRequest(new Request('https://bridge.example/index.json'), {});
   const j = JSON.parse(await res.text());
-  check('GET /index.json → 200 + sources', res.status === 200 && j.sources.length === 2);
+  check('GET /index.json → 200 + 4 sources', res.status === 200 && j.sources.length === 4);
   check('index.json carries live host (no YOUR-HOST placeholder)', JSON.stringify(j).includes('https://bridge.example') && !JSON.stringify(j).includes('YOUR-HOST'));
   check('index.json source urls are absolute http(s) (Sources.parseIndex filter)',
     j.sources.every(s => /^https?:\/\/.+/.test(s.url)), JSON.stringify(j.sources.map(s => s.url)));
   check('index.json does not misuse `languages` as prose (it must be a playlist URL)',
     j.sources.every(s => !s.languages || /^https?:\/\//.test(s.languages)), JSON.stringify(j.sources.map(s => s.languages)));
+  // v5: the user's live Sri Lanka TV playlists + official live sites (Trap #3)
+  const SL = 'https://raw.githubusercontent.com/dictationb1/srilanka-anantplay/main';
+  const slTv = j.sources.find(s => s.id === 'sl-iptv-all');
+  const slSites = j.sources.find(s => s.id === 'sl-official-live-sites');
+  check('index.json: Sri Lanka TV playlist (category m3u + language m3u in `languages`)',
+    !!slTv && slTv.type === 'playlist' && slTv.url === SL + '/srilanka_category.m3u' && slTv.languages === SL + '/srilanka_language.m3u');
+  check('index.json: Sri Lanka official live sites (https sites.json)',
+    !!slSites && slSites.type === 'sites' && slSites.url === SL + '/srilanka_sites.json');
+  check('index.json: ZERO duplicate ids and ZERO duplicate urls (parseIndex dedupe)',
+    new Set(j.sources.map(s => s.id)).size === j.sources.length && new Set(j.sources.map(s => s.url)).size === j.sources.length);
+  check('index.json: every source has id+name+type and a known v2.27.1 type',
+    j.sources.every(s => s.id && s.name && ['sites', 'playlist', 'deeplinks', 'events'].includes(s.type)));
+  check('index.json: Sri Lanka urls are https (strict #38 webAddress hosts)',
+    j.sources.filter(s => String(s.id).startsWith('sl-')).every(s => s.url.startsWith('https://') && (!s.languages || s.languages.startsWith('https://'))));
 
   const sites = await handleRequest(new Request('https://bridge.example/sites.json'), {});
   const sj = JSON.parse(await sites.text());

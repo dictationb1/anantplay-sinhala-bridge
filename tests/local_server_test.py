@@ -194,9 +194,29 @@ class TestRealHttpDelivery(unittest.TestCase):
         types = [s["type"] for s in j["sources"]]
         self.assertIn("sites", types)
         self.assertIn("deeplinks", types)
+        self.assertIn("playlist", types)  # v5: the Sri Lanka TV playlist
+        # bridge-generated sources carry the live host; the Sri Lanka TV
+        # references are the user's live https raw.githubusercontent URLs
+        sl_base = "https://raw.githubusercontent.com/dictationb1/srilanka-anantplay/main"
         for s in j["sources"]:
-            self.assertIn(f"http://127.0.0.1:{PORT}", s["url"])
             self.assertNotIn("YOUR-HOST", s["url"])
+            if str(s["id"]).startswith("sl-"):
+                self.assertTrue(s["url"].startswith(sl_base), s["url"])
+            else:
+                self.assertIn(f"http://127.0.0.1:{PORT}", s["url"])
+        # v2.27.1 strict parseIndex: zero duplicate ids/urls, known types only
+        ids = [s["id"] for s in j["sources"]]
+        urls = [s["url"] for s in j["sources"]]
+        self.assertEqual(len(ids), len(set(ids)), ids)
+        self.assertEqual(len(urls), len(set(urls)), urls)
+        for s in j["sources"]:
+            self.assertIn(s["type"], ("sites", "playlist", "deeplinks", "events"))
+            self.assertTrue(s.get("name"))
+        sl_tv = next(s for s in j["sources"] if s["id"] == "sl-iptv-all")
+        self.assertEqual(sl_tv["url"], sl_base + "/srilanka_category.m3u")
+        self.assertEqual(sl_tv["languages"], sl_base + "/srilanka_language.m3u")
+        sl_sites = next(s for s in j["sources"] if s["id"] == "sl-official-live-sites")
+        self.assertEqual(sl_sites["url"], sl_base + "/srilanka_sites.json")
 
     def test_11_sites_and_deeplinks_json(self):
         status, _, data = get("/sites.json")
@@ -221,7 +241,7 @@ class TestRealHttpDelivery(unittest.TestCase):
     def test_12_bridge_ui_served(self):
         status, _, data = get("/")
         self.assertEqual(status, 200)
-        self.assertIn("Sinhala Subtitle Bridge".encode() or "සිංහල උපසිරැසි පාලම".encode(), data)
+        self.assertIn("AnantPlay Sinhala/Tamil Subtitle Bridge v5".encode(), data)
         status, _, _ = get("/app.js")
         self.assertEqual(status, 200)
         status, _, _ = get("/style.css")
@@ -300,3 +320,205 @@ class TestRealHttpDelivery(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ── v5: the one-URL AnantPlay contract on the local server ─────────────────────
+class TestV5Routes(unittest.TestCase):
+    """The manifest, the pure Stremio listing and the v5 human-token delivery."""
+
+    @classmethod
+    def setUpClass(cls):
+        _start_server()
+
+    @classmethod
+    def tearDownClass(cls):
+        _stop_server()
+
+    def test_21_manifest_json(self):
+        status, headers, data = get("/manifest.json")
+        self.assertEqual(status, 200)
+        m = json.loads(data)
+        self.assertEqual(m["resources"], ["subtitles"])
+        self.assertEqual(m["types"], ["movie", "series"])
+        self.assertEqual(m["idPrefixes"], ["tt"])
+        self.assertTrue(m["version"].startswith("5."))
+
+    def test_22_pure_listing_shape(self):
+        # Subs.find() sends NO query params — this is the exact path AnantPlay calls.
+        # The upstream search is live (OpenSubtitles etc.); either it answers entries
+        # or the network is unavailable — both are valid listing shapes (never an error).
+        status, _, data = get("/subtitles/movie/tt0468569.json")
+        self.assertEqual(status, 200)
+        j = json.loads(data)
+        self.assertIn("subtitles", j)
+        self.assertIsInstance(j["subtitles"], list)
+        for e in j["subtitles"]:
+            self.assertIn(e["lang"], ("sin", "tam", "eng"), e)
+            self.assertTrue(e["url"].startswith(BASE + "/sub/"))
+            self.assertTrue(e.get("subtitleFileName"))
+        # episode ids (tt:s:e) parse too
+        status2, _, _ = get("/subtitles/series/tt0903747:1:2.json")
+        self.assertEqual(status2, 200)
+        # a bad id is an explicit 400 + empty list, never a 404 html body
+        try:
+            get("/subtitles/movie/notatt.json")
+            self.fail("bad id must 400")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 400)
+            self.assertEqual(json.loads(e.read()).get("subtitles"), [])
+
+    def test_23_v5_human_token_roundtrip_and_cache(self):
+        # a self-describing human token names ONE allowlisted upstream file; the
+        # server SSRF-guards it, fetches it, publishes permanently and serves 200
+        tok = _encode_v5({"k": "h", "u": "https://dl.opensubtitles.org/en/download/sub/v5-local-test.gz", "l": "sin"})
+        try:
+            status, headers, data = get("/sub/" + tok + ".srt")
+            # the fixture does not exist upstream → a clean 502 (or 200 if some other
+            # leg published it) — anything but a 400/500 crash
+            self.assertIn(status, (200, 502))
+        except urllib.error.HTTPError as e:
+            self.assertIn(e.code, (502,), e.code)
+
+    def test_24_v5_job_token_is_honest_501(self):
+        # the zero-cloud local server cannot translate: a job token says so clearly
+        tok = _encode_v5({"k": "job", "t": "movie", "i": "tt0468569", "s": 0, "e": 0, "l": "si"})
+        try:
+            get("/sub/" + tok + ".srt")
+            self.fail("job token must 501")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 501)
+            self.assertIn(b"Cloudflare Worker", e.read())
+
+    def test_25_transcribe_without_key_is_501(self):
+        body = json.dumps({"b64": base64.b64encode(b"fakeaudio12345678").decode(), "mime": "audio/mpeg"}).encode()
+        try:
+            post("/api/transcribe", body)
+            self.fail("transcribe must 501 without a Groq key")
+        except urllib.error.HTTPError as e:
+            self.assertEqual(e.code, 501)
+            self.assertIn(b"Groq", e.read())
+
+    def test_26_transcribe_rejects_non_audio_and_bad_imdb(self):
+        for payload, code in (
+            ({"b64": base64.b64encode(b"x" * 20).decode(), "mime": "text/html"}, 415),
+            ({"b64": base64.b64encode(b"x" * 20).decode(), "mime": "audio/mpeg", "imdb": "nope"}, 400),
+            ({}, 400),
+        ):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                post("/api/transcribe", json.dumps(payload).encode())
+            self.assertEqual(ctx.exception.code, code, payload)
+
+
+def _b64url(s: str) -> str:
+    import base64 as _b
+    return _b.urlsafe_b64encode(s.encode()).decode().rstrip("=")
+
+
+def _encode_v5(payload) -> str:
+    return "v5" + _b64url(json.dumps(payload))
+
+
+# ── v5: /api/diag — the 1-tap Troubleshoot & Report system (Worker parity) ─────
+class TestDiagRoutes(unittest.TestCase):
+    """Real-HTTP proof of the diagnostic log: shape, the bounded ring, the
+    dry probe and the ZERO-secret-leak guarantee (with fake keys planted in
+    the server environment)."""
+
+    # assembled at runtime: no key-shaped literal is ever tracked (secret scan)
+    FAKE_GROQ = "gsk_" + "fakefakefakefakefakefakefake01234567"
+    FAKE_SUBDL = "subdl-fake-key-0123456789abcdef"
+
+    @classmethod
+    def setUpClass(cls):
+        os.environ["GROQ_API_KEY"] = cls.FAKE_GROQ
+        os.environ["SUBDL_API_KEY"] = cls.FAKE_SUBDL
+        _start_server()
+
+    @classmethod
+    def tearDownClass(cls):
+        _stop_server()
+        os.environ.pop("GROQ_API_KEY", None)
+        os.environ.pop("SUBDL_API_KEY", None)
+
+    def test_27_diag_shape_and_9_adapters(self):
+        status, headers, data = get("/api/diag")
+        self.assertEqual(status, 200)
+        self.assertIn("no-store", headers.get("Cache-Control", ""))
+        j = json.loads(data)
+        self.assertTrue(j["ok"])
+        self.assertEqual(j["version"], "5.0.0")
+        self.assertFalse(j["runtime"]["kvBound"])
+        self.assertFalse(j["runtime"]["aiBound"])
+        ids = [s["id"] for s in j["sources"]]
+        self.assertEqual(ids, ["piratelk", "zoom", "baiscope", "subz", "opensubsLegacy",
+                               "opensubsStremio", "thesubtitledb", "subdl", "subsource"])
+        self.assertTrue(j["privacy"]["scrubbed"])
+        self.assertLessEqual(len(j["events"]), 25)
+        self.assertEqual(j["limits"]["ringCap"], 25)
+        self.assertTrue(j["whisper"]["groq"])  # the planted env key is CONFIGURED…
+        self.assertIn("providers", j["translation"])
+
+    def test_28_diag_zero_secret_leak(self):
+        _, _, data = get("/api/diag?probe=tt0468569")
+        text = data.decode("utf-8")
+        self.assertNotIn(self.FAKE_GROQ, text)      # …but its VALUE never appears
+        self.assertNotIn(self.FAKE_SUBDL, text)
+        self.assertNotIn("gsk_", text)
+        self.assertNotIn("Bearer ", text)
+        self.assertNotIn("127.0.0.1:8766/api/diag?probe", text)  # no request echo beyond input
+
+    def test_29_diag_probe_imdb(self):
+        status, _, data = get("/api/diag?probe=tt0468569")
+        self.assertEqual(status, 200)
+        j = json.loads(data)
+        p = j["probe"]
+        self.assertEqual(p["resolved"]["imdb"], "tt0468569")
+        legs = {l["id"]: l for l in p["legs"]}
+        self.assertIn("opensubsLegacy", legs)
+        self.assertIn(legs["opensubsLegacy"]["status"], ("ok", "empty", "error"))
+        self.assertIn(legs["subdl"]["status"], ("ok", "empty", "error"))  # env key set → runs
+        self.assertEqual(legs["zoom"]["status"], "skipped")               # worker-only adapter
+        self.assertEqual(p["anantPlayBudget"]["retryBudgetSec"], 35)
+        self.assertTrue(p["anantPlayBudget"]["satisfied"])
+        for leg in p["legs"]:
+            self.assertIsInstance(leg["ms"], int)
+
+    def test_30_diag_probe_channel_name_graceful(self):
+        status, _, data = get("/api/diag?probe=Rupavahini")
+        self.assertEqual(status, 200)
+        p = json.loads(data)["probe"]
+        self.assertIsNone(p["resolved"])
+        self.assertIn("Sri Lanka TV index", p["note"])
+
+    def test_31_health_and_status_parity(self):
+        status, _, data = get("/health")
+        self.assertEqual(status, 200)
+        h = json.loads(data)
+        self.assertTrue(h["ok"])
+        self.assertEqual(h["version"], "5.0.0")
+        self.assertEqual(len(h["sources"]), 9)
+        status, _, data = get("/api/status")
+        self.assertEqual(status, 200)
+        s = json.loads(data)
+        self.assertEqual(s["storage"], "local-disk")
+        self.assertTrue(s["secrets"]["groq"])
+        self.assertEqual(s["whisper"]["maxTranscribeBytes"], 10 * 1024 * 1024)
+
+    def test_32_ring_bounded_under_load(self):
+        # each /api/search records 3 source events; 12 searches = 36 events
+        for _ in range(12):
+            try:
+                get("/api/search?imdb=tt0133093")
+            except Exception:
+                pass
+        _, _, data = get("/api/diag")
+        j = json.loads(data)
+        self.assertLessEqual(len(j["events"]), 25)
+        self.assertGreaterEqual(len(j["events"]), 1)
+        # newest first
+        ts = [e["t"] for e in j["events"]]
+        self.assertEqual(ts, sorted(ts, reverse=True))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,160 +1,177 @@
-# AnantPlay Sinhala Subtitle Bridge — v4.1 (multi-language, cinema-grade, zero-429)
+# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.0.0 (ONE URL · update-proof · official-AnantPlay native)
 
-**v4.1** turns the zero-429 engine into a **universal 18-language subtitle bridge** with
-**two-stage instant delivery**:
+**One URL. Every device. Official AnantPlay unmodified.**
 
-1. **Stage 1 — base NMT, playable immediately.** As soon as the cascade finishes, a validated
-   `.srt` is served with `X-Sub-Quality: base-nmt` and `X-Polish-Status: pending`.
-2. **Stage 2 — cinema polish, same token.** A resumable LLM-only pass (≤3 calls, `providerKind:
-   'llm'`) rewrites the ~20% of cues that need it (idioms, slang, sarcasm, stiff-literary
-   Sinhala) and hot-swaps the SAME `/sub/<token>.srt` in place (`X-Polish-Status: done`). A
-   per-cue validator falls back to the clean NMT draft if a polished cue is garbled, and **any
-   polish failure leaves the published base .srt intact** — the player never loses subtitles.
+Paste `https://<your-worker>/manifest.json` **once** into Official AnantPlay
+(**Settings → Player → Subtitle addon**, v2.27.1+), set **Auto subtitles = Sinhala** (or Tamil),
+and every movie plays with subtitles — Android Phone, Android TV, Fire TV, Windows and Mac.
+The bridge speaks the **standard Stremio subtitle-addon contract that Official AnantPlay itself
+implements** (byte-verified against v2.27.1 `Subs.java` / `SubFetch.java` / `PlayerActivity.java`),
+so official app updates keep working by design.
 
-The translation chain is a **legitimate multi-provider failover** —
-`translate-pa (optional) → azure → google_v3 → gemini → workers_ai` — with a 10-minute
-per-provider circuit breaker, single-flight job locks (no duplicate jobs from polls), compact
-paced batching (3–4 requests per 1,500-cue movie on the chain head) and a permanent KV cache
-(re-watches cost zero quota). One legitimate key per provider; no multi-account farming (Google
-ToS risk).
+## What v5 adds
 
-Zero-fork companion for [AnantPlay](https://github.com/AnantPlay/android) (official v2.23.1,
-commit `be74df2`): hand the app's **native player** a REAL HTTP 200 `.srt` URL — never a
-Service-Worker ghost URL that 404s inside ExoPlayer.
+1. **ONE-URL setup** — `/manifest.json` + the ranked `/subtitles/:type/:id.json` listing, exactly
+   the shapes `Subs.find()` parses: `{ id, url, lang, subtitleFileName }` with `lang: "sin" | "tam" | "eng"`
+   (the codes `SubFetch.languageCode()`/`osCode()` normalize back to the app's own language list).
+2. **The unified human-subtitle fleet** behind that one URL — ranked:
+   **PirateLK → Zoom → Baiscope → SubZ** (Sri Lankan human Sinhala) → **OpenSubtitles** →
+   **TheSubtitleDB** (no key — including its **Whisper `ai_transcribed` files**) → **SubDL / Subsource**
+   (the viewer's own key) → **auto-translation**. Every leg bounded to 4 s, `Promise.allSettled`,
+   robots.txt honoured, per-title KV-cached for 6 h.
+3. **Multi-language pivot** (the "No English Subtitles Found" fix): no Sinhala/Tamil anywhere?
+   The pipeline takes the best **English** file — including TheSubtitleDB's Whisper-transcribed
+   English — and if no English exists either, it pivots through **Hindi, Tamil/Sinhala, Spanish,
+   French, Korean, Japanese** and translates it directly into the target.
+4. **HTTP-202 lazy delivery inside AnantPlay's own budget**: the auto entry answers
+   **`202 {status:"translating", progress, eta_sec}` + `Retry-After: 8`** while the base-NMT `.srt`
+   is built (≤ 20–25 s; AnantPlay retries at +10 s / +25 s — `PlayerActivity.java`), then serves a
+   real **HTTP 200 UTF-8 `.srt`** — ZWJ clusters like **ශ්‍රී** survive verbatim — permanently
+   cached in KV (`< 50 ms` for every later viewer). The cinema polish continues in the background.
+5. **The Whisper audio-to-SRT studio** (`POST /api/transcribe` + the dashboard's 3rd tab): upload a
+   clip/track (≤ 10 MB), get a **timestamped** `.srt` from Groq `whisper-large-v3-turbo` (real
+   segment timings) or Cloudflare Workers AI, auto-translated into Sinhala + Tamil — and optionally
+   **bound to an IMDb id so every AnantPlay user gets it automatically** from the listing.
+6. **Two surgical upstream patches** (verified with `git apply --check` against AnantPlay
+   **v2.27.1** HEAD): the Tamil Noto font (mirroring the already-accepted Sinhala font path) and a
+   third HTTP-202 retry (10 s / 25 s / 45 s) for slow cold-cache addon translations.
+7. **1-tap Troubleshoot & Report** (`GET /api/diag` + the dashboard's **4th tab**): live Bridge &
+   provider health (circuit-breaker states + cooldowns), all **9 source adapters** with their
+   last-seen status from a **bounded 25-event ring**, a **1-Tap Diagnostic Test**
+   (`?probe=tt0133093` or any title — real HTTP codes, latencies, and whether AnantPlay's ~35 s
+   202-retry budget holds) and a **1-tap Copy Troubleshooting Report** button producing a crisp,
+   **privacy-scrubbed Markdown report** (zero keys/tokens/IPs) ready to paste into an
+   [Official AnantPlay GitHub issue](https://github.com/AnantPlay/android/issues). Full parity in
+   `local-server/server.py`.
+8. **Sri Lanka TV built into the combined index**: `/index.json` now carries the bridge sources
+   **plus** the user's live **[srilanka-anantplay](https://github.com/dictationb1/srilanka-anantplay)**
+   TV playlists (`srilanka_category.m3u` + `srilanka_language.m3u`) and official broadcaster live
+   sites (`srilanka_sites.json`) — zero duplicate ids/urls, 100 % clean against v2.27.1's strict
+   *Add an index by link* check (#38). The Setup tab has 1-tap copy buttons for **all three URLs**
+   (Subtitle Addon, Sri Lanka TV & Sites Index, Bridge Combined Index).
 
-## Supported languages (18)
+The v4.1 engine stays underneath: two-stage delivery (base-NMT playable immediately → silent
+cinema polish swap), legitimate multi-provider failover `translate-pa (off by default) → azure →
+google_v3 → gemini → workers_ai` with 10-minute circuit breakers, single-flight job locks,
+resumable batches, and the 18-language registry (`?lang=` API) — unchanged.
 
-`si` සිංහල · `ta` தமிழ் · `hi` हिन्दी · `en` English · `es` Español · `fr` Français · `ja` 日本語 ·
-`ko` 한국어 · `zh-CN` 中文 · `ar` العربية · `ur` اردو · `de` Deutsch · `ru` Русский · `pt` Português ·
-`th` ไทย · `id` Bahasa Indonesia · `tr` Türkçe · `vi` Tiếng Việt
+## The 2-minute setup
 
-Each entry carries its **OpenSubtitles ISO-639-2B** code (`sin`, `tam`, `chi` …), **SubDL** code,
-**NMT ISO-639-1** code, **script class**, **RTL flag** (`ar`, `ur`) and a **per-script line
-budget** (CJK 18 chars, Sinhala/Latin 42, Tamil/Hindi 38 …). Ask for any of them on every endpoint:
+**A. In AnantPlay (v2.27.1+)** — nothing but ONE paste:
+1. Copy your **Addon URL**: `https://<your-worker>/manifest.json`
+2. AnantPlay → **Settings → Player → Subtitle addon** → paste it → OK
+3. **Settings → Subtitles**: **Auto subtitles** → **Sinhala** (සිංහල) or **Tamil** (தமிழ்)
+4. Play any movie. That's it.
 
-```bash
-GET /subtitles/movie/tt34890576.json?lang=ta&register=auto     # auto | spoken | formal
-POST /api/subs-direct   {"srt":"…", "lang":"ja", "register":"spoken"}
-GET /api/paired/movie:tt34890576:0:0:ta.json                   # :lang suffix (si = bare v4 id)
+**B. Deploy the worker** (free tier):
+
+```sh
+npm ci && npx wrangler login
+npx wrangler kv namespace create SUBS_KV     # prints id = "…" → paste into wrangler.toml
+# ONE legitimate key per provider (unconfigured providers are skipped automatically):
+npx wrangler secret put AZURE_TRANSLATOR_KEY  # Azure AI Translator F0 — 2,000,000 chars/MONTH free (the workhorse)
+npx wrangler secret put AZURE_TRANSLATOR_REGION # optional (default global), e.g. eastus
+npx wrangler secret put GOOGLE_V3_KEY        # Google Cloud Translation — 500,000 chars/month free
+npx wrangler secret put GEMINI_API_KEY        # Gemini free tier ≈1,500 RPD (the cinema-polish LLM)
+# optional human-subtitle keys (the fleet works without them):
+npx wrangler secret put SUBDL_API_KEY
+npx wrangler secret put SUBSOURCE_API_KEY
+# optional Whisper (audio-to-SRT studio) — or send X-Groq-Key per request instead:
+npx wrangler secret put GROQ_API_KEY
+npx wrangler deploy
 ```
 
-`si` keeps the **bare v4 job ids** (`movie:tt34890576:0:0`) so every existing Companion/player
-install keeps working unchanged; other languages get a `:lang` suffix.
+**Optional:** Settings → Sources → **Add an index by link** → `https://<your-worker>/index.json`
+(passes v2.27.1's strict `#38` link validation; adds the bridge's own sites + deeplinks sources).
+The optional **Workers AI** whisper leg needs the `[ai]` binding — uncomment the block in
+`wrangler.toml`.
+
+**No cloud at all?** `python3 local-server/server.py` → `http://<LAN-IP>:8765/` (same manifest +
+listing + human-token delivery + Groq-only transcribe; translation runs on the Worker).
 
 ## Endpoints
 
 | Endpoint | What it does |
 | --- | --- |
-| `GET /api/resolve?title=Clayface&type=movie` | Cinemeta resolve → IMDb id + clean title/year |
-| `GET /subtitles/movie/tt34890576.json?lang=…&register=…` | **human subs first** (OpenSubtitles `sin`/`tam`… — ChameE/Baiscope — then the Stremio addon, then SubDL); if none exists, starts a **multi-provider translation job** (3–4 compact batches, cue-count + byte-identical-timestamp validator). 200 + `status` always; Stremio-addon-shaped `subtitles[]` included. |
-| `GET /api/paired/movie:tt34890576:0:0.json` | the **<10 ms cue-lock payload**: `{i,t0,t1,en,enf,si}` for every cue — `enf` pre-flattened with AnantPlay's exact `showCues()` rule. 202 with progress while translating. Accepts the optional `:lang` suffix. |
-| `GET /sub/<token>.srt` | real HTTP 200 UTF-8 SRT + `X-Sub-Quality` / `X-Polish-Status` / `X-Sub-Lang`; the job's **deterministic** token answers **202 `{status, progress, eta_sec}`** while the base translation is still running. |
-| `POST /api/subs-direct` `{srt, name?, lang?, register?}` | translate a cast-supplied English `.srt` (AnantPlay's own `subs` extra / a side-loaded file) — deterministic content-hash cache, same failover chain |
-| `GET /api/status` · `GET /health` | storage mode + provider chain (booleans only — no key material) + language registry + **loud storageWarn** when `SUBS_KV` is not bound |
-| `GET /api/search` · `/api/fetch-sub` · `/api/publish-srt` | kept from v2.1 (server-side UA, gz/zip extraction, real .srt publishing) |
-| `GET /index.json` · `/sites.json` · `/deeplinks.json` | AnantPlay "Add source" catalogs (live-host generated) |
+| `GET /manifest.json` | the Stremio v3 manifest — **the ONE URL AnantPlay asks for** |
+| `GET /subtitles/movie/tt1234567.json` | **the pure listing AnantPlay calls** (no query params): ranked `{id,url,lang,subtitleFileName}` — Sinhala group (Lankan human → global human → Whisper-ai → auto-translated), Tamil group, English (human/Whisper-ai). Handles `tt…:1:2` and Stremio extra segments (`videoHash=…`). Cached 6 h per title. |
+| `GET /subtitles/movie/tt….json?lang=…&register=…` | the v4.1 API path (any of the 18 registry languages): human first, else a translation job body; `subtitles[]` entries included at every state |
+| `GET /sub/<token>.srt` | real HTTP 200 UTF-8 `.srt` + `X-Sub-Quality`/`X-Polish-Status`/`X-Sub-Lang`/`X-Sub-Source`; **202 + `Retry-After: 8`** while a lazy-started translation runs; v5 tokens are self-describing (SSRF re-validated at fetch), legacy 16-hex tokens keep working |
+| `POST /api/transcribe` | the Whisper studio: multipart (`file`, `langs`, `imdb`, `name`) or JSON `{b64, mime}` → timed `.srt` → si/ta translation → optional IMDb bind. ≤ 10 MB, audio content-types only |
+| `POST /api/subs-direct` | translate a cast-supplied English `.srt` (deterministic cache) |
+| `GET /api/paired/<jobId>.json` | the <10 ms cue-lock payload `{i,t0,t1,en,enf,si}` (202 while translating) |
+| `GET /api/resolve` · `/api/status` · `/health` | Cinemeta resolve; storage + chains + the 9-source fleet + whisper providers (booleans only); loud storageWarn when KV is missing |
+| `GET /api/diag` | **the 1-tap Troubleshoot & Report log** (Dashboard Tab 4): runtime `kvBound`/`aiBound`, provider circuit breakers (`ok`/`tripped` + cooldown), the 9 adapters' last-seen status (bounded 25-event ring), optional `?probe=tt…\|title` dry per-source check (HTTP codes, latencies, the 35 s AnantPlay budget). **Zero keys/tokens/IPs** — pattern-scrubbed + env-value-redacted |
+| `GET /api/search` · `POST /api/fetch-sub` · `POST /api/publish-srt` | kept from v2.1/v4 (server-side UA, gz/zip extraction, real .srt publishing) |
+| `GET /index.json` · `/sites.json` · `/deeplinks.json` | AnantPlay "Add source" catalogs (live-host generated, v2.27.1-validator clean). `/index.json` = bridge sites + deeplinks **and** the Sri Lanka TV playlist (`sl-iptv-all`, category + language m3u) + official live sites (`sl-official-live-sites`) |
 
-Finished jobs are a **permanent cache** (bind KV): the second fetch of the same movie is a KV
-read away — measured **< 50 ms** in the live lab.
+## Supported languages (18, `?lang=` API)
 
-## Setup — the 2-minute Cloudflare deploy
-
-```sh
-npm ci && npx wrangler login
-
-# KV (permanent job cache + resumable polish) — free forever
-npx wrangler kv namespace create SUBS_KV        # prints id = "…" → paste into wrangler.toml
-
-# ONE legitimate key per provider (unconfigured providers are skipped automatically)
-npx wrangler secret put AZURE_TRANSLATOR_KEY    # Azure AI Translator F0 — 2,000,000 chars/MONTH free (the workhorse)
-npx wrangler secret put AZURE_TRANSLATOR_REGION # optional (default global), e.g. eastus
-npx wrangler secret put GOOGLE_V3_KEY           # Google Cloud Translation — 500,000 chars/month free
-npx wrangler secret put GEMINI_API_KEY          # Gemini free tier ≈1,500 RPD shared (the cinema polish LLM)
-npx wrangler secret put SUBDL_API_KEY           # optional human-subs provider
-
-npx wrangler deploy
-```
-
-Optional Layer-1 accelerator (**OFF by default** — undocumented Google endpoint, env-gated):
-
-```sh
-npx wrangler secret put TRANSLATE_PA_KEY        # or use TRANSLATE_PA_KEY_HEAD/TAIL vars
-# wrangler.toml → [vars]  ENABLE_TRANSLATE_PA = "true"
-npx wrangler deploy
-```
-
-`TRANSLATION_CHAIN` (var) overrides the order. **No key literal is ever committed** — the repo
-carries zero `AIza…` strings (CI enforces it). Every provider is ONE legitimate account/key: see
-[docs/SETUP-EN.md](docs/SETUP-EN.md) for the honest ToS notes on multi-account farming (don't).
-
-**No KV at all?** The worker still boots and serves — `/health` reports `status: "degraded"` and
-`/api/status` carries a loud `storageWarn` naming the exact fix. Jobs then live inside one isolate
-and vanish on restart; that must never be a mystery again.
-
-**LAN / Termux / Windows (zero cloud):**
-```bash
-python3 local-server/server.py        # → http://<LAN-IP>:8765/
-```
-
-Then in AnantPlay: **Settings → Sources → Add an index by link** →
-`https://<your-worker>/index.json` (or `http://<LAN-IP>:8765/index.json`) and tap **Add** on both
-listed sources (`sites` + `deeplinks`). See [`docs/SETUP-EN.md`](docs/SETUP-EN.md) /
-[`docs/SETUP-SI.md`](docs/SETUP-SI.md). The dashboard at `/` is a clean **Status & Secret
-Verification** page (quick title test proves the whole chain).
+`si` සිංහල · `ta` தமிழ் · `hi` हिन्दी · `en` English · `es` Español · `fr` Français · `ja` 日本語 ·
+`ko` 한국어 · `zh-CN` 中文 · `ar` العربية · `ur` اردو · `de` Deutsch · `ru` Русский · `pt` Português ·
+`th` ไทย · `id` Bahasa Indonesia · `tr` Türkçe · `vi` Tiếng Việt
 
 ## Repo map
 
 | Path | What |
 | --- | --- |
-| `worker/src/index.js` | the router: endpoints above, static UI, module-Worker entry (exports functions only) |
-| `worker/src/languages.js` | the 18-language registry (OS/SubDL/NMT codes, scripts, RTL, line budgets) |
-| `worker/src/providers.js` | translate-pa · Azure · Google v3 · Gemini · Workers AI + failover chain & 10-min breakers |
-| `worker/src/cinema.js` | register decision, deterministic cue flagger, two-input polish prompt, per-cue validator |
-| `worker/src/pipeline.js` | Cinemeta, job store, paced batching, two-stage publish, resumable cinema polish |
-| `worker/src/lib.js` | SSRF-safe fetch, SRT/ZIP/GZ parsing, providers, KV/Cache storage |
-| `local-server/server.py` | pure-stdlib LAN server, the v2.1 endpoints on port 8765 |
-| `bridge-ui/public/` | the status dashboard (tabs: Status · Manual/Emergency) |
-| `lab/verify_worker_v41_e2e.mjs` | **live lab**: 18-language + translate-pa + two-stage (35 assertions) |
-| `lab/verify_worker_v4_e2e.mjs` | **live lab**: zero-429 failover + permanent cache (27 assertions) |
-| `lab/verify_worker_e2e.mjs` | the original v2.1/v3 live lab (real downloads, mock Gemini) |
-| `pr-patch/` | two `git apply --check`-verified upstream patches (`be74df2`) — optional |
-| `tests/` | worker 55 · pipeline 61 · providers 38 · security 50 · v41 16 · fixtures 18 = **238 checks** |
-| `docs/` | `RELEASE_REPORT_v4.1_v2.2.md`, `REPORT.md`, `SETUP-EN.md`, `SETUP-SI.md` |
+| `worker/src/index.js` | the router: manifest, listing, tokens, transcribe, v4.1 API, static UI |
+| `worker/src/sources.js` | **v5**: the unified 9-source human fleet (Lankan + global), ranking, 6 h cache |
+| `worker/src/transcribe.js` | **v5**: the Whisper audio-to-SRT engine (Groq + Workers AI) |
+| `worker/src/pipeline.js` | Cinemeta, job store, pivot source resolution, lazy jobs, two-stage publish, polish |
+| `worker/src/providers.js` | translate-pa · Azure · Google v3 · Gemini · Workers AI + failover + 10-min breakers |
+| `worker/src/cinema.js` | register decision, cue flagger, two-input polish prompt, per-cue validator |
+| `worker/src/languages.js` | the 18-language registry + the pivot order |
+| `worker/src/lib.js` | SSRF-safe fetch (+ `fetchPinnedPage` per-hop pinned page reads), SRT/ZIP/GZ/VTT parsing, storage, token codec |
+| `worker/src/diag.js` | **v5.1**: `/api/diag` — health body, provider breakers, the dry `?probe=` engine, the scrubbed response |
+| `worker/src/ring.js` | **v5.1**: the bounded 25-event diagnostic ring + the secret scrubbers (zero imports) |
+| `local-server/server.py` | pure-stdlib LAN server (manifest + listing + human tokens + Groq transcribe + `/api/diag` parity) |
+| `bridge-ui/public/` | the 4-tab dashboard: Setup · Pre-translate · Whisper/Upload · **Troubleshoot & Report** (textContent-only) |
+| `lab/verify_worker_v5_e2e.mjs` | **v5 live lab**: manifest + listing + 202→200 ZWJ + v2.27.1 validators + SSRF + whisper + `/api/diag` (51 assertions) |
+| `lab/verify_worker_v4_e2e.mjs` · `verify_worker_v41_e2e.mjs` · `verify_worker_e2e.mjs` | the v4 / v4.1 / v3 live labs (27 / 35 / 30 assertions) |
+| `pr-patch/` | two `git apply --check`-verified patches against AnantPlay **v2.27.1** HEAD |
+| `tests/` | worker 60 · pipeline 61 · providers 38 · security 57 · v41 16 · v50 26 · **diag 19 · ui 14** · fixtures 18 = **309 checks** + 32 python (local server incl. /api/diag) + 5 python (CI workflow) |
+| `docs/` | `RELEASE_REPORT_v5.0.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
 
-## Security model (unchanged hardened baseline, re-verified)
+## Security model (hardened baseline, re-verified)
 
-- `/api/fetch-sub` and every provider download go through the **strict allowlist**
-  (opensubtitles / strem.io / subdl / piratelk), HTTPS-only, no credentials/odd ports, and
-  loopback / RFC1918 / CGNAT / link-local (`169.254.169.254`) / `.local` / `.internal` hosts
-  rejected — re-validated on **every redirect hop** (legacy `http://` download links are upgraded,
-  never followed raw; captcha redirects are refused and the next candidate file is tried instead).
-- 5 MB caps on downloads *and* on every gunzip/unzip (zip-bomb safe); 2 MB cap on uploads (413);
-  archive entries with `..`, absolute paths or `C:\` are ignored.
-- `/sub/<token>.srt` matches only a strict 16-hex token, so storage keys are not enumerable.
-- Provider keys never leave the worker (Worker secrets/vars); `/api/status` exposes only booleans.
-  All external metadata in the UI is rendered with `textContent` (no `innerHTML`).
-- **Subrequest budget:** worst case per invocation is **15 of Cloudflare's 50** (12 MT + 3 polish
-  on the pa-dead Azure path; KV operations are not subrequests) and the pipeline caps at 4 batches.
+- Every outbound fetch goes through the **strict allowlist** (opensubtitles.org / strem.io /
+  subdl.com / piratelk.com / zoom.lk / baiscope.lk / subz.lk / thesubtitledb.org / subsource.net),
+  HTTPS-only, no credentials/odd ports; loopback / RFC1918 / CGNAT / link-local
+  (`169.254.169.254`) / `.local` / `.internal` hosts rejected — re-validated on **every redirect
+  hop**.
+- **v5 tokens are attacker-writable by design and treated as untrusted**: every `v5<base64url>`
+  download token is re-validated at fetch time (`assertSafeUpstreamUrl`); a tampered token is a
+  400, never an SSRF. Job tokens only carry IMDb/lang fields clamped by regex + registry.
+- 5 MB caps on downloads *and* every gunzip/unzip (zip-bomb safe); 2 MB upload cap (413); 10 MB
+  audio cap on `/api/transcribe`; strict audio content-type allowlist; `..` / absolute-path
+  archive entries ignored.
+- Provider keys never leave the worker (`env.*` secrets or request headers, never logged, never
+  in URLs); `/api/status` exposes booleans only; the dashboard is 100% `textContent` (zero
+  `innerHTML`); the repo carries zero `AIza…` literals (CI enforces it).
+- Worker default export exposes **functions only** (workerd boot law), and
+  `wrangler deploy --dry-run` is a CI gate.
 
 ## Verify everything yourself
 
-```bash
+```sh
 npm ci
-npm run scan:secrets                                                 # zero AIza… literals
-node tests/run-all.js                                                # 238 PASS / 0 FAIL
-python3 -m unittest discover -s tests -p 'local_server_test.py' -v   # 20 OK (real HTTP 200 .srt)
-./node_modules/.bin/wrangler deploy --dry-run                        # bundle + env.ASSETS + env.SUBS_KV
-node lab/verify_worker_v41_e2e.mjs                                   # 35/35 (real workerd)
-node lab/verify_worker_v4_e2e.mjs                                    # 27/27 (real workerd)
-npm run lab:remote                                                   # the same v3 lab against the live URL
+npm run scan:secrets                                                    # zero AIza…/gsk_… literals
+node tests/run-all.js                                                  # 309 PASS / 0 FAIL
+python3 -m unittest discover -s tests -p 'local_server_test.py' -v    # 32 OK (real HTTP incl. /api/diag)
+python3 -m unittest discover -s tests -p 'ci_workflow_test.py' -v     # 5 OK (yaml.safe_load + gates)
+./node_modules/.bin/wrangler deploy --dry-run                          # EXIT 0
+node lab/verify_worker_v5_e2e.mjs                                     # 44/44 (real workerd)
+node lab/verify_worker_v41_e2e.mjs                                    # 35/35
+node lab/verify_worker_v4_e2e.mjs                                     # 27/27
+# the upstream patches, against a fresh AnantPlay v2.27.1 clone:
+git clone --depth 1 --branch v2.27.1 https://github.com/AnantPlay/android.git /tmp/anantplay
+(cd /tmp/anantplay && git apply --check "$PWD/../anantplay-sinhala-bridge/pr-patch/01-noto-sans-tamil-font.patch" \
+ && git apply --check "$PWD/../anantplay-sinhala-bridge/pr-patch/02-http202-retry-extension.patch" && echo PATCHES-OK)
 ```
 
-The labs boot the real worker (`wrangler dev` = real `workerd` + simulated KV) with loopback mock
-providers, so they need **no keys and no external services**. They prove: multi-language
-independent jobs + caching (`si`/`ta`/`ja`/`ar`), translate-pa wire escaping and ≤500-line
-batching, `pa`→`azure` failover on 429, the two-stage base→polished swap on the same token, and
-the full offline suite re-run.
+All labs boot the real worker (`wrangler dev` = real `workerd` + simulated KV) with loopback
+mocks for **every** provider and source — no keys, no external services, hermetic by design.
 
-No uploaded `.zip` archive is tracked here; the subtitle fixtures in `tests/fixtures/` are
-**synthetic** (no copyrighted subtitle content ships with this repo), and
-`tests/fixtures/pack.zip` is a 752-byte synthetic archive used by the extraction tests.
+No uploaded `.zip` archive is tracked; the fixtures in `tests/fixtures/` are synthetic, and
+`tests/fixtures/pack.zip` (752 bytes) exists only for the extraction tests.

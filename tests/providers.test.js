@@ -104,6 +104,14 @@ function mockProviders(o) {
     if (url.indexOf('strem.io') >= 0) return new Response(JSON.stringify({ subtitles: [] }), { status: 200 });
     if (url.indexOf('subdl') >= 0) return new Response(JSON.stringify({}), { status: 200 });
     if (url.indexOf('piratelk') >= 0) return new Response('User-agent: *\nDisallow:', { status: 200 });
+    if (url.indexOf('zoom.lk') >= 0 || url.indexOf('baiscope.lk') >= 0 || url.indexOf('subz.lk') >= 0) {
+      return new Response('User-agent: *\nDisallow: /', { status: 200 }); // v5 fleet: Lankan legs stay off (robots)
+    }
+    if (url.indexOf('thesubtitledb.org') >= 0) {
+      return new Response(JSON.stringify({ subtitles: { items: [] } }), { status: 200 }); // v5 fleet: tsdb empty
+    }
+    if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
+
     return origFetch(url, init);
   };
   return { spy, restore: () => { globalThis.fetch = origFetch; } };
@@ -147,7 +155,7 @@ const ORIGIN = 'https://bridge.example';
   check('failover: job starts (provider azure first)', j.status === 'translating' && j.provider === 'azure', j.provider);
   await Promise.all(ctx.waited);
   // the first azure call 429'd → the breaker tripped → google took EVERY batch
-  const finalRes = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json'), env, {});
+  const finalRes = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?lang=si'), env, {});
   const final = JSON.parse(await finalRes.text());
   check('failover: the job reports done with the failover provider recorded', final.status === 'done' && typeof final.provider === 'string' && final.provider !== '', final.provider);
   const srtText = kv._map.get('sub:' + j.si.token);
@@ -183,7 +191,7 @@ const ORIGIN = 'https://bridge.example';
   // N concurrent + sequential polls while the (instant-mock) job is parked in ctx.waited
   const polls = [];
   for (let i = 0; i < 6; i++) {
-    polls.push(handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json'), env, ctx));
+    polls.push(handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?lang=si'), env, ctx));
   }
   const bodies = await Promise.all(polls);
   const allTranslating = bodies.every((r) => [r].some(() => true));

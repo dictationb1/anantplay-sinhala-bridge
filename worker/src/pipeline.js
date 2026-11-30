@@ -41,16 +41,18 @@
 import {
   sha256Hex, publishSrt, parseSrtCues, reassembleSrt, toCleanSrt,
   openSubsSearch, stremioOsSearch, subdlSearch, pirateLkSearch, fetchUpstreamSub, SUBDL_UA,
+  encodeV5Token, decodeV5Token,
 } from './lib.js';
 import {
   chainOf, providerStatus, translateWithFailover, ProviderError,
 } from './providers.js';
-import { DEFAULT_LANG, LANGUAGES, langOf, isKnownLang, scriptReOf, maxCharsOf } from './languages.js';
+import { DEFAULT_LANG, LANGUAGES, langOf, isKnownLang, scriptReOf, maxCharsOf, pivotCandidatesFor } from './languages.js';
 import {
   cinemetaContext, registerForGenres, flagCuesForPolish, buildPolishPrompt, validPolishedCue,
 } from './cinema.js';
+import { searchHumanSubsCached } from './sources.js';
 
-const PIPELINE_VERSION = '4.1.0';
+const PIPELINE_VERSION = '5.0.0';
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 const MIN_CUES = 8;                 // below this the file is not a real subtitle track
 const MAX_CUES = 6000;              // a 4-hour movie has ~4000 cues; refuse anything absurd
@@ -104,6 +106,107 @@ function jobIdOf(type, imdb, season, episode) {
 }
 
 const JOB_ID_RE = /^(movie|series):tt\d{4,10}:\d{1,4}:\d{1,5}(:[a-z]{2}(-CN)?)?$/;
+
+// ── v5: Stremio id parsing + self-describing download tokens ────────────────
+
+/** AnantPlay v2.27.1 Subs.find():558 builds `series/<imdb>:<season>:<episode>`
+ * and Stremio clients may append extra path segments (videoHash=…). Accept
+ * `tt123`, `tt123:1` and `tt123:1:2` → {imdb, season, episode} or null. */
+function parseStremioId(idSeg) {
+  const m = /^(tt\d{4,10})(?::(\d{1,4})(?::(\d{1,5}))?)?$/.exec(String(idSeg || '').trim());
+  if (!m) return null;
+  return {
+    imdb: m[1],
+    season: m[2] ? Math.max(1, Math.min(999, Number(m[2]))) : 0,
+    episode: m[3] ? Math.max(1, Math.min(9999, Number(m[3]))) : 0,
+  };
+}
+
+/** v5 self-describing JOB token — the download URL is stable BEFORE any job
+ * exists, so a listing is cacheable while the download lazily starts the exact
+ * job it names. Payload is attacker-writable: every field re-validated here. */
+function v5JobToken(type, imdb, season, episode, lang) {
+  return encodeV5Token({ k: 'job', t: type === 'series' ? 'series' : 'movie', i: imdb, s: season || 0, e: episode || 0, l: lang });
+}
+function decodeV5JobToken(p) {
+  if (!p || p.k !== 'job' || typeof p.i !== 'string') return null;
+  if (p.t !== 'movie' && p.t !== 'series') return null;
+  if (!/^tt\d{4,10}$/.test(p.i)) return null;
+  const lang = isKnownLang(p.l) ? String(p.l) : null;
+  if (!lang) return null;
+  return {
+    type: p.t, imdb: p.i,
+    season: p.t === 'series' ? clampInt(p.s, 0, 999) : 0,
+    episode: p.t === 'series' ? clampInt(p.e, 0, 9999) : 0,
+    lang,
+  };
+}
+
+/** v5 self-describing HUMAN token — one upstream human file. The URL is
+ * re-validated against the allowlist at fetch time (nothing in a token is
+ * trusted): a tampered token is a 400, never an SSRF. */
+function v5HumanToken(url, osLang, release) {
+  return encodeV5Token({ k: 'h', u: String(url).slice(0, 700), l: String(osLang).slice(0, 3), r: String(release || '').slice(0, 100) });
+}
+function decodeV5HumanToken(p) {
+  if (!p || p.k !== 'h' || typeof p.u !== 'string' || !/^https?:\/\//.test(p.u)) return null;
+  if (!/^[a-z]{2,3}$/.test(String(p.l || ''))) return null;
+  return { url: p.u, osLang: String(p.l).toLowerCase(), release: String(p.r || '').slice(0, 100) };
+}
+
+// ── v5: the AnantPlay listing (Subs.java-compatible `subtitles` entries) ─────
+
+/** Build the Stremio/AnantPlay `subtitles` array for the pure listing route.
+ * Order inside a language group is the SERVER RANKING AnantPlay's auto-pick
+ * keeps (Subs.java "Query one Stremio-protocol addon, preserving the server's
+ * ranking" + autoSubs takes found.get(0)):
+ *   Sri Lankan human → global human → ai_transcribed (Whisper) → auto-translated.
+ * Sinhala group first, then Tamil, then human English (nothing to auto-translate).
+ */
+function stremioSubtitleEntries(origin, o) {
+  const entries = [];
+  const humanOf = (os) => (o.human && Array.isArray(o.human[os]) ? o.human[os] : []).slice(0, 3);
+  const pushGroup = (osCode, langCode, englishName) => {
+    for (const h of humanOf(osCode)) {
+      if (!h || !h.url) continue;
+      entries.push({
+        id: String(h.id || h.provider + ':' + String(h.url).slice(-24)),
+        url: origin + '/sub/' + v5HumanToken(h.url, osCode, h.release) + '.srt',
+        lang: osCode,
+        subtitleFileName: String(h.fileName || (h.release || englishName) + '.srt'),
+        ...(h.hearingImpaired ? { hearingImpaired: true } : {}),
+        ...(h.ai ? { ai: true } : {}),
+        ...(h.downloads ? { downloads: h.downloads } : {}),
+      });
+    }
+    // the auto-translated entry: omitted ONLY when the job permanently proved
+    // there is no source anywhere for this language (errorCode 'no-source')
+    const st = o.jobStates ? o.jobStates[langCode] : null;
+    if (st !== 'no-source') {
+      entries.push({
+        id: jobIdOf(o.type, o.imdb, o.season, o.episode) + ':' + langCode,
+        url: origin + '/sub/' + v5JobToken(o.type, o.imdb, o.season, o.episode, langCode) + '.srt',
+        lang: osCode,
+        subtitleFileName: englishName + ' (auto-translated).srt',
+      });
+    }
+  };
+  pushGroup('sin', 'si', 'Sinhala');
+  pushGroup('tam', 'ta', 'Tamil');
+  // English: the translation SOURCE language — human / Whisper-ai files only
+  for (const h of humanOf('eng').slice(0, 1)) {
+    if (!h || !h.url) continue;
+    entries.push({
+      id: String(h.id || h.provider + ':' + String(h.url).slice(-24)),
+      url: origin + '/sub/' + v5HumanToken(h.url, 'eng', h.release) + '.srt',
+      lang: 'eng',
+      subtitleFileName: String(h.fileName || (h.release || 'English') + '.srt'),
+      ...(h.ai ? { ai: true } : {}),
+      ...(h.hearingImpaired ? { hearingImpaired: true } : {}),
+    });
+  }
+  return entries;
+}
 
 async function deterministicToken(prefix, jobId) {
   return (await sha256Hex(prefix + '|' + jobId)).slice(0, 16);
@@ -382,37 +485,23 @@ async function ensureSubtitleJob(env, ctx, params) {
     }
   }
 
-  // 2. human Sinhala first — the richest Sinhala index is the legacy OpenSubtitles REST
-  //    (ChameE/Baiscope uploads); the Stremio addon and SubDL si are the fallbacks.
-  //    Any of them can be rate-limited (403) at any moment; every leg degrades cleanly.
+  // 2. v5 UNIFIED FLEET: human target-language files first — Sri Lankan
+  //    (piratelk/zoom/baiscope/subz) → OpenSubtitles/Stremio/TheSubtitleDB/
+  //    SubDL/Subsource — ranked, deduped, KV-cached per title for 6 h.
   //    ZERO translation quota is ever spent when a human file exists.
-  const subdlKey = String((env && env.SUBDL_API_KEY) || '').trim() || String(params.subdlKey || '').trim();
-  // v4.1: human subs in ANY registry language (OpenSubtitles ISO-639-2B codes).
-  // For the DEFAULT si job this is byte-identical to v4 (sin); other languages
-  // map through the registry (tam, hin, spa, jpn, ara…). SubDL search API takes
-  // one language per call; si keeps the v4 behaviour, others query their code.
-  const osLangs = [langInfo.osCode];
-  const [osSi, stremioSi, subdlSi] = await Promise.all([
-    openSubsSearch(imdb, season, episode, null, osLangs, env).catch(() => []),
-    stremioOsSearch(type, imdb, season, episode, osLangs, env).catch(() => []),
-    (async () => {
-      if (lang !== DEFAULT_LANG) return [];   // SubDL si-only in v4 parity; other langs via OS/stremio
-      return subdlSearch(imdb, season, episode, null, subdlKey).catch(() => []);
-    })(),
-  ]);
-  const humanCandidates = [];
-  const osBest = pickHumanSub(osSi, langInfo.osCode);
-  if (osBest) humanCandidates.push(osBest);
-  const stremioBest = pickHumanSub(stremioSi, langInfo.osCode);
-  if (stremioBest) humanCandidates.push(stremioBest);
-  const sdBest = lang === DEFAULT_LANG ? pickHumanSub(subdlSi, 'si') : null;
-  if (sdBest) humanCandidates.push(sdBest);
+  const extraHosts = env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [];
+  const fleet = await searchHumanSubsCached(env, {
+    type, imdb, season, episode, title: titleHint,
+    wantOsCodes: [langInfo.osCode],
+    subdlKey: String(params.subdlKey || '').trim(),
+    subsourceKey: String(params.subsourceKey || '').trim(),
+    fresh: !!params.fresh,
+  });
+  const humanCandidates = (fleet.byLang[langInfo.osCode] || []).slice(0, 4);
 
   for (const cand of humanCandidates) {
     try {
-      const siText = await fetchUpstreamSub(cand.url, {
-        extraHosts: env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [],
-      });
+      const siText = await fetchUpstreamSub(cand.url, { extraHosts });
       const cues = parseSrtCues(siText);
       if (cues.length < MIN_CUES) continue; // a stub file — try the next provider
       await publishSrt(env, siText, { token: siToken, permanent: true });
@@ -421,7 +510,8 @@ async function ensureSubtitleJob(env, ctx, params) {
         id: jobId, type, imdb, season, episode, status: 'done', source: 'human',
         provider: cand.provider, release: cand.release || '', cues: cues.length,
         siToken, enToken: null, model: null, createdAt: now,
-        lang, quality: 'human', polishStatus: 'off',
+        lang, quality: cand.ai ? 'ai-transcribed' : 'human', polishStatus: 'off',
+        ai: !!cand.ai,
       };
       await putJob(env, job);
       await kvPut(env, 'paired:' + jobId, JSON.stringify({
@@ -431,54 +521,54 @@ async function ensureSubtitleJob(env, ctx, params) {
     } catch (e) { /* try the next provider */ }
   }
 
-  // 3. no human Sinhala → AI-translate the best English file through the
-  //    multi-provider chain (azure → google_v3 → gemini → workers_ai).
-  //    A specific file can be captcha-gated (302 → captcha) or rate-limited,
-  //    so try up to 4 candidates.
-  const [osEn, stremioEn] = await Promise.all([
-    openSubsSearch(imdb, season, episode, null, ['eng'], env).catch(() => []),
-    stremioOsSearch(type, imdb, season, episode, ['eng'], env).catch(() => []),
-  ]);
-  const enCandidates = [];
-  for (const r of osEn) { if (enCandidates.length < 3) enCandidates.push(r); }
-  for (const r of stremioEn) { if (enCandidates.length < 4) enCandidates.push(r); }
-  const enCand = enCandidates[0] || null;
-  if (!enCand) {
+  // 3. no human file in the target language → v5 MULTI-LANGUAGE PIVOT: the best
+  //    source file anywhere (English first — incl. TheSubtitleDB's Whisper
+  //    ai_transcribed files — then Hindi, the other Lankan language, Spanish,
+  //    French, Korean, Japanese), translated directly into the target.
+  const pivots = pivotCandidatesFor(lang);   // si → [en, hi, ta, es, fr, ko, ja]; ta → [en, hi, si, …]
+  const chain = chainOf(env, lang);
+  let chosen = null, sourceText = null, sourceLang = 'en', lastErr = null;
+  for (const srcLang of pivots) {
+    const os = langOf(srcLang).osCode;
+    const srcFleet = os === langInfo.osCode ? fleet
+      : await searchHumanSubsCached(env, {
+        type, imdb, season, episode, title: titleHint, wantOsCodes: [os],
+        subdlKey: String(params.subdlKey || '').trim(),
+        subsourceKey: String(params.subsourceKey || '').trim(),
+        fresh: !!params.fresh,
+      });
+    const hits = (srcFleet.byLang[os] || []).slice(0, 3);
+    for (const hit of hits) {
+      try {
+        const text = await fetchUpstreamSub(hit.url, { extraHosts });
+        const cues = parseSrtCues(text);
+        if (cues.length < MIN_CUES) continue; // stub — next candidate
+        chosen = hit;
+        sourceText = text;
+        sourceLang = srcLang;
+        break;
+      } catch (e) { lastErr = e; }
+    }
+    if (chosen) break;
+  }
+  if (!chosen) {
     const hints = [];
     if (titleHint) hints.push({ provider: 'piratelk', url: 'https://piratelk.com/?s=' + encodeURIComponent(titleHint) });
     hints.push({ provider: 'opensubtitles', url: 'https://rest.opensubtitles.org/search/imdbid-' + imdb.replace(/^tt/, '') + '/sublanguageid-sin' });
-    return { notFound: true, hints };
+    const error = 'no subtitle source found in any language (' + pivots.map((l) => langOf(l).english).join(', ') + ')'
+      + (lastErr ? ' — last error: ' + String(lastErr && lastErr.message ? lastErr.message : lastErr).slice(0, 120) : '');
+    return { notFound: true, errorCode: 'no-source', error, hints };
   }
-  const chain = chainOf(env, lang);
   if (!chain.length) {
     return { needsKey: 'No human subtitle exists for this title in ' + langInfo.english + ' yet, and no translation provider is configured. Set ONE of: wrangler secret put AZURE_TRANSLATOR_KEY (2M chars/month free), wrangler secret put GOOGLE_V3_KEY (500K chars/month free), wrangler secret put GEMINI_API_KEY, or add the [ai] binding (Workers AI).' };
   }
 
-  // fetch the COMPLETE synced English .srt once (cached in entext:<jobId>);
-  // a captcha-gated or rate-limited file falls through to the next candidate
-  let enText = null;
-  let chosen = enCand;
-  const cachedEn = await kvGet(env, 'entext:' + jobId);
-  if (cachedEn && !params.fresh) {
-    enText = cachedEn;
-  } else {
-    let lastErr = null;
-    for (const cand of enCandidates) {
-      try {
-        enText = await fetchUpstreamSub(cand.url, {
-          extraHosts: env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [],
-        });
-        chosen = cand;
-        break;
-      } catch (e) { lastErr = e; }
-    }
-    if (!enText) {
-      return { notFound: true, error: 'English source file could not be fetched: ' + (lastErr && lastErr.message ? lastErr.message : 'unknown') };
-    }
-  }
+  // the source .srt is fetched exactly once; entext:<jobId> holds it for the
+  // resumable translation run (a resumed run never refetches or re-bills)
+  const enText = sourceText;
   const enCues = parseSrtCues(enText);
   if (enCues.length < MIN_CUES || enCues.length > MAX_CUES) {
-    return { notFound: true, error: 'English source file unusable (' + enCues.length + ' cues)' };
+    return { notFound: true, error: 'source subtitle file unusable (' + enCues.length + ' cues)' };
   }
   await publishSrt(env, enText, { token: enToken, permanent: true });
   await kvPut(env, 'entext:' + jobId, enText);
@@ -493,11 +583,12 @@ async function ensureSubtitleJob(env, ctx, params) {
         provider: chain[0], chain: chain.slice(), release: chosen.release || '', cues: enCues.length,
         siToken, enToken, done: 0, total: batches.length, providers: [],
         batchDone: batches.map(() => false), startedAt: now, createdAt: now, error: null,
-        // v4.1 two-stage + multi-language state
-        lang, register, quality: 'base-nmt', polishStatus: 'pending',
+        // v4.1 two-stage + multi-language state; v5: the pivot source language
+        lang, register, sourceLang, quality: 'base-nmt', polishStatus: 'pending',
       };
   job.lang = lang;
   job.register = register;
+  job.sourceLang = sourceLang;   // v5 pivot: en | hi | ta/si | es | fr | ko | ja
   if (job.status !== 'done') { job.quality = job.quality || 'base-nmt'; job.polishStatus = job.polishStatus || 'pending'; }
   if (params.fresh || !existing || existing.status !== 'translating') {
     job.done = 0;
@@ -526,7 +617,7 @@ async function resumeTranslationJob(env, jobId) {
   const enText = await kvGet(env, 'entext:' + jobId);
   if (!enText) {
     job.status = 'error';
-    job.error = 'cached English source vanished (re-request with ?fresh=1) — without SUBS_KV bound, jobs do not survive isolate restarts';
+    job.error = 'cached source subtitle vanished (re-request with ?fresh=1) — without SUBS_KV bound, jobs do not survive isolate restarts';
     await putJob(env, job);
     return;
   }
@@ -548,7 +639,7 @@ async function resumeTranslationJob(env, jobId) {
     await runPool(batches.map((_, b) => b).filter((b) => !job.batchDone[b]), CONCURRENCY, async (b) => {
       const idxs = batches[b];
       const items = idxs.map((i) => ({ i, text: enCues[i].lines.join('\n') }));
-      const r = await translateBatchRobust(env, items, { model: job.model, targetLang: job.lang || DEFAULT_LANG });
+      const r = await translateBatchRobust(env, items, { model: job.model, targetLang: job.lang || DEFAULT_LANG, sourceLang: job.sourceLang || 'en' });
       for (let k = 0; k < idxs.length; k++) siTexts[idxs[k]] = r.texts[k];
       job.batchDone[b] = true;
       job.done = job.batchDone.filter(Boolean).length;
@@ -849,4 +940,6 @@ export {
   makeBatches, runPool, ensureSubtitleJob, resumeTranslationJob, getPaired, jobForToken,
   translateDirectSub, translateBatchRobust, runCinemaPolish,
   langJobIdOf, parseLangOf, langJobIdOf as jobLangIdOf,
+  // v5 (functions only — workerd rejects exported constants)
+  parseStremioId, stremioSubtitleEntries, v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken,
 };

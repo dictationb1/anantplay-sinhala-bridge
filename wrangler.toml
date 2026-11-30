@@ -1,13 +1,29 @@
-# AnantPlay Sinhala Subtitle Bridge v4 — Cloudflare Worker (free tier)
-# One unified worker: the Bridge UI, real /sub/<token>.srt delivery, the v3 Companion
-# API AND the v4 MULTI-PROVIDER zero-429 translation engine.
+# AnantPlay Sinhala/Tamil Subtitle Bridge v5 — Cloudflare Worker (free tier)
+# ONE URL for Official AnantPlay (v2.27.1+): Settings → Player → Subtitle addon
+#   → https://<your-worker>/manifest.json   (paste once, every device)
 #
-# ── v4 TRANSLATION CHAIN (automatic failover, ONE legitimate key each) ────────
+# ── v5 ONE-URL ENGINE ─────────────────────────────────────────────────────────
+#   · The Stremio subtitle-addon contract (manifest + ranked /subtitles listing)
+#     speaks the SAME protocol Official AnantPlay itself uses — immune to
+#     official updates by design (byte-verified against v2.27.1 Subs.java).
+#   · Human sources first (ranked): PirateLK → Zoom → Baiscope → SubZ (Sri Lankan)
+#     → OpenSubtitles → TheSubtitleDB (incl. Whisper ai_transcribed) → SubDL /
+#     Subsource (your own key) → then instant auto-translation.
+#   · Multi-language pivot: no Sinhala/Tamil anywhere? English first, then
+#     Hindi / the other Lankan language / Spanish / French / Korean / Japanese
+#     is translated DIRECTLY into Sinhala/Tamil.
+#   · HTTP-202 lazy delivery: the auto entry answers 202 (+Retry-After: 8)
+#     while the base-nmt .srt is built (≤ 20–25 s, inside AnantPlay's ~35 s
+#     retry budget), then 200 UTF-8 .srt forever (permanent KV cache, < 50 ms).
+#   · Whisper audio-to-SRT studio: POST /api/transcribe (Groq
+#     whisper-large-v3-turbo with real segment timings, or Workers AI).
+#
+# ── TRANSLATION CHAIN (automatic failover, ONE legitimate key each) ──────────
 #   TRANSLATION_CHAIN (var, optional) — default order:
 #     azure → google_v3 → gemini → workers_ai
-#   npx wrangler secret put AZURE_TRANSLATOR_KEY     # Azure AI Translator F0: 2,000,000 chars/MONTH free (Sinhala ✓ NMT)
+#   npx wrangler secret put AZURE_TRANSLATOR_KEY     # Azure AI Translator F0: 2,000,000 chars/MONTH free (Sinhala+Tamil ✓ NMT)
 #   npx wrangler secret put AZURE_TRANSLATOR_REGION  # optional (default global), e.g. eastus
-#   npx wrangler secret put GOOGLE_V3_KEY            # Google Cloud Translation: 500,000 chars/month free (Sinhala ✓)
+#   npx wrangler secret put GOOGLE_V3_KEY            # Google Cloud Translation: 500,000 chars/month free
 #   npx wrangler secret put GEMINI_API_KEY           # Gemini free tier ≈1,500 RPD shared (LLM quality)
 #   [ai] binding below (uncomment)                   # Workers AI: 10,000 neurons/day, ZERO external key
 #   Any 429 trips a 10-minute per-provider circuit breaker and the batch continues
@@ -18,6 +34,19 @@
 #   account/key suspension. One legitimate key per provider + failover + the
 #   permanent KV cache is the sustainable architecture.
 #
+# ── OPTIONAL HUMAN-SOURCE KEYS (the viewer's own; the fleet works without) ────
+#   npx wrangler secret put SUBDL_API_KEY            # SubDL: 2,000 searches/day per key
+#   npx wrangler secret put SUBSOURCE_API_KEY        # Subsource: 7,200 requests/day
+#
+# ── WHISPER AUDIO-TO-SRT (the /api/transcribe studio) ─────────────────────────
+#   Provider 1 — Groq (real segment timestamps, free tier):
+#     npx wrangler secret put GROQ_API_KEY            # or send X-Groq-Key per request
+#   Provider 2 — Cloudflare Workers AI (zero external key, needs the [ai]
+#     binding): uncomment the [ai] block below. A local `wrangler dev` run never
+#     calls it (the labs mock Groq), so CI stays hermetic either way.
+#   [ai]
+#   binding = "AI"
+#
 # ── KV (STRONGLY recommended — free forever) ──────────────────────────────────
 #   100,000 reads/day + 1,000 writes/day free. Without it jobs are per-isolate:
 #   they vanish on isolate restarts ("token cold / isolate miss") and the worker
@@ -25,20 +54,22 @@
 #   npx wrangler kv namespace create SUBS_KV     # prints an id → paste it below
 #   npx wrangler deploy
 #
-# v3 secrets kept: GEMINI_API_KEY, SUBDL_API_KEY (optional human-subs provider).
-# v4 lab: node lab/verify_worker_v4_e2e.mjs  (real workerd + local KV + mock providers)
+# v5 lab: node lab/verify_worker_v5_e2e.mjs  (real workerd + local KV + mock
+# providers + mock sources + mock Groq — the AnantPlay v2.27.1 contract, live)
 
 name = "anantplay-si-subs-bridge"
 main = "worker/src/index.js"
 compatibility_date = "2024-10-01"
 
-# Static Bridge UI, served by Cloudflare's asset layer on the same origin as the API.
-# Only non-asset paths (/index.json, /sites.json, /deeplinks.json, /api/*, /sub/*, /subtitles/*) reach the Worker.
+# Static Bridge UI (the 3-tab dashboard), served by Cloudflare's asset layer on
+# the same origin as the API. Only non-asset paths (/manifest.json, /index.json,
+# /sites.json, /deeplinks.json, /api/*, /sub/*, /subtitles/*) reach the Worker.
 [assets]
 directory = "./bridge-ui/public"
 binding = "ASSETS"
 
-# KV store (STRONGLY recommended: permanent translation cache + resumable job store).
+# KV store (STRONGLY recommended: permanent translation cache + resumable job
+# store + the 6 h per-title human-search cache).
 # This id belongs to the production namespace (anantplay-si-subs-bridge.techworldlk.workers.dev).
 # Deploying to ANOTHER account? Replace it with your own:
 #   npx wrangler kv namespace create SUBS_KV     # prints id = "…" → paste above
@@ -50,7 +81,8 @@ binding = "SUBS_KV"
 id = "bced026adaee4ddaa641a033a2ddb552"
 
 # Optional: extra subtitle hosts /api/fetch-sub may download from (the built-in allowlist is
-# opensubtitles.org, opensubtitles.com, subdl.com, subdl.org, piratelk.com).
+# opensubtitles.org, opensubtitles.com, strem.io, subdl.com, subdl.org, piratelk.com,
+# zoom.lk, baiscope.lk, subz.lk, thesubtitledb.org, subsource.net).
 # [vars]
 # ALLOWED_SUB_HOSTS = "mysubtitles.example,mirror.example"
 
@@ -58,8 +90,8 @@ id = "bced026adaee4ddaa641a033a2ddb552"
 # ── v4.1 MULTI-LANGUAGE + TRANSLATE-PA (Layer 1, optional) ────────────────────
 # Any registry language: GET /subtitles/movie/tt….json?lang=si|ta|hi|en|es|fr|ja|ko|zh-CN|ar|ur|de|ru|pt|th|id|tr|vi
 #                        &register=auto|spoken|formal  (auto = genre-decided; Epic/History → formal)
-# Two-stage delivery: the base NMT .srt is playable immediately (X-Sub-Quality: base-nmt);
-# the cinema polish upgrades the SAME token in the background (X-Polish-Status: pending→done).
+# The PURE path (NO query params — what Official AnantPlay itself requests) always
+# answers the ranked sin/tam/eng listing with subtitleFileName entries.
 #
 # translate-pa — Chrome's keyless translation endpoint, live-verified 2026-11-22
 # (natural SPOKEN Sinhala, 500-line batches, <i> tags preserved). UNDOCUMENTED:
@@ -79,3 +111,7 @@ id = "bced026adaee4ddaa641a033a2ddb552"
 # Test/lab only: point the pipeline at a local mock Gemini (loopback is allowed, nothing else
 # non-https). Never set this in production.
 # GEMINI_API_BASE = "http://127.0.0.1:8788"
+# Test/lab only base overrides (the documented loopback pattern; NEVER in production):
+# OS_REST_BASE / STREMIO_OS_BASE / CINEMETA_BASE / TSDB_BASE / PIRATELK_BASE /
+# ZOOMLK_BASE / BAISCOPE_BASE / SUBZ_BASE / GROQ_API_BASE / AZURE_API_BASE /
+# GOOGLE_V3_BASE / GEMINI_API_BASE / TRANSLATE_PA_BASE

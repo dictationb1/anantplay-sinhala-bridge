@@ -36,6 +36,7 @@
 
 import { SUBDL_UA } from './lib.js';
 import { LANGUAGES, langOf, isKnownLang, scriptReOf } from './languages.js';
+import { recordEvent } from './ring.js';
 
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 
@@ -94,6 +95,12 @@ class ProviderError extends Error {
 
 function timeoutSignal(ms) {
   return typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(ms) : undefined;
+}
+
+/** v5: the provider-agnostic source-language resolver (pivot support). */
+function sourceLangOf(cfg) {
+  const s = String((cfg && cfg.sourceLang) || 'en').trim().toLowerCase();
+  return /^[a-z]{2}(-cn)?$/.test(s) ? s : 'en';
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -174,6 +181,7 @@ async function paTranslateCues(env, cfg, items, fetchImpl) {
   const key = paKeyOf(env);
   const f = fetchImpl || fetch;
   const tgt = String((cfg && cfg.targetLang) || 'si');
+  const src = sourceLangOf(cfg);
   if (tgt === 'en') throw new ProviderError('pa', 400, 'english-target job: the source file already is English');
   // Flatten: every physical cue line is its own item (translate-pa MERGES \n
   // inside one item). Passthrough lines (empty / ♪ / [SFX] / (directions))
@@ -192,7 +200,7 @@ async function paTranslateCues(env, cfg, items, fetchImpl) {
       method: 'POST',
       headers: { 'Content-Type': 'application/json+protobuf', 'X-Goog-API-Key': key },
       signal: timeoutSignal(PA_TIMEOUT_MS),
-      body: JSON.stringify([[slice.map((x) => escapeForPa(x.line)), 'en', tgt], 'te_client']),
+      body: JSON.stringify([[slice.map((x) => escapeForPa(x.line)), src, tgt], 'te_client']),
     });
     if (!res.ok) {
       const text = await res.text().catch(() => '');
@@ -267,11 +275,15 @@ function azureChunks(items) {
 async function azureTranslateCues(env, cfg, items) {
   const key = String(env.AZURE_TRANSLATOR_KEY || '').trim();
   const region = String(env.AZURE_TRANSLATOR_REGION || '').trim() || 'global';
+  // v5: from/to derive from the job (pivot: hin→si …) — the v4.1 `to=si`
+  // hardcode silently broke every non-Sinhala target on the real endpoint.
+  const src = sourceLangOf(cfg);
+  const tgt = String((cfg && cfg.targetLang) || 'si');
   const out = new Array(items.length);
   const chunks = azureChunks(items);
   for (const chunk of chunks) {
     const body = chunk.map((it) => ({ Text: it.i + '|' + it.text }));
-    const res = await fetch(azureBaseOf(env) + '/translate?api-version=3.0&from=en&to=si&textType=plain', {
+    const res = await fetch(azureBaseOf(env) + '/translate?api-version=3.0&from=' + encodeURIComponent(src) + '&to=' + encodeURIComponent(tgt) + '&textType=plain', {
       method: 'POST',
       headers: {
         'Ocp-Apim-Subscription-Key': key,
@@ -294,10 +306,21 @@ async function azureTranslateCues(env, cfg, items) {
     for (let k = 0; k < chunk.length; k++) {
       const t = arr[k] && arr[k].translations && arr[k].translations[0] && arr[k].translations[0].text;
       if (typeof t !== 'string') throw new ProviderError('azure', 502, 'missing azure translation for item ' + chunk[k].i);
-      out[items.indexOf(chunk[k])] = t;
+      // v5: the numbered protocol rides INSIDE each Text element — unwrap the
+      // 'n|' prefix (the v4.1 delivery leaked it into every translated cue;
+      // position-aligned fallback when the model drops the prefix)
+      out[items.indexOf(chunk[k])] = unwrapNumbered(t, chunk[k].i);
     }
   }
   return out;
+}
+
+/** v5: strip a leading 'n|' from an MT answer element; null when absent. */
+function unwrapNumbered(t, expectedN) {
+  const m = /^\s*(\d+)\s*\|\s?([\s\S]*)$/.exec(String(t));
+  if (m && Number(m[1]) === Number(expectedN)) return m[2];
+  if (m) return m[2];   // a renumbered prefix: still unwrap (position keeps alignment)
+  return String(t);     // no prefix: the answer IS the cue text
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -348,6 +371,9 @@ function googleV3BaseOf(env) {
 
 async function googleV3TranslateCues(env, cfg, items) {
   const key = String(env.GOOGLE_V3_KEY || '').trim();
+  // v5: source/target from the job (pivot support)
+  const src = sourceLangOf(cfg);
+  const tgt = String((cfg && cfg.targetLang) || 'si');
   const out = new Array(items.length);
   const chunks = googleChunks(items);
   for (const chunk of chunks) {
@@ -357,8 +383,8 @@ async function googleV3TranslateCues(env, cfg, items) {
       signal: timeoutSignal(GOOGLE_TIMEOUT_MS),
       body: JSON.stringify({
         q: chunk.map((it) => it.i + '|' + it.text),
-        source: 'en',
-        target: 'si',
+        source: src,
+        target: tgt,
         format: 'text',
       }),
     });
@@ -375,7 +401,7 @@ async function googleV3TranslateCues(env, cfg, items) {
     for (let k = 0; k < chunk.length; k++) {
       const t = ts[k] && ts[k].translatedText;
       if (typeof t !== 'string') throw new ProviderError('google_v3', 502, 'missing google translation');
-      out[items.indexOf(chunk[k])] = t;
+      out[items.indexOf(chunk[k])] = unwrapNumbered(t, chunk[k].i);
     }
   }
   return out;
@@ -408,13 +434,19 @@ function geminiBaseOf(env) {
   }
 }
 
-function buildTranslatePrompt(count, targetLang) {
+function buildTranslatePrompt(count, targetLang, sourceLang) {
   const l = langOf(targetLang) || langOf('si');
   const isSi = l.code === 'si';
   const langName = isSi ? 'Sinhala (සිංහල)' : l.english + ' (' + l.native + ')';
   const spokenName = isSi ? 'spoken Sinhala a Sri Lankan audience reads instantly'
     : 'natural, fluent ' + l.english + ' a local audience reads instantly';
-  return 'You are a professional movie subtitle translator. Translate English subtitles into natural, fluent, ' + langName + '.\n'
+  // v5 pivot: the source may not be English (hin/tam/spa/fre/kor/jpn → target)
+  const src = sourceLangOf({ sourceLang });
+  const srcInfo = langOf(src);
+  const sourceLine = src === 'en'
+    ? 'Translate English subtitles into natural, fluent, ' + langName + '.'
+    : 'Translate ' + (srcInfo ? srcInfo.english : src.toUpperCase()) + ' subtitles into natural, fluent, ' + langName + '. (The source is ' + (srcInfo ? srcInfo.english : src.toUpperCase()) + ', not English.)';
+  return 'You are a professional movie subtitle translator. ' + sourceLine + '\n'
     + 'STRICT output rules:\n'
     + '- Output EXACTLY one line per input line, in the format: <number>|<' + l.english + ' translation>\n'
     + '- Keep the <number> unchanged. Never merge, split, reorder or skip lines.\n'
@@ -435,7 +467,7 @@ async function geminiTranslateCues(env, cfg, items) {
   // a base pass keeps the v4 translate prompt, now target-language aware.
   const prompt = isPolish
     ? cfg.polishPrompt
-    : buildTranslatePrompt(items.length, cfg && cfg.targetLang) + compactLines(items);
+    : buildTranslatePrompt(items.length, cfg && cfg.targetLang, cfg && cfg.sourceLang) + compactLines(items);
   let lastErr = null;
   for (const model of models) {
     const res = await fetch(geminiBaseOf(env) + '/v1beta/models/' + encodeURIComponent(model) + ':generateContent', {
@@ -513,15 +545,18 @@ function workersAiConfigured(env) {
 }
 
 async function workersAiTranslateCues(env, cfg, items) {
+  const src = sourceLangOf(cfg);
+  const tgtName = (langOf((cfg && cfg.targetLang) || 'si') || langOf('si')).english;
+  const srcName = (langOf(src) || langOf('en')).english;
   const out = new Array(items.length);
   for (let s = 0; s < items.length; s += WORKERS_AI_MAX_CUES) {
     const chunk = items.slice(s, s + WORKERS_AI_MAX_CUES);
-    const prompt = cfg && cfg.polishPrompt ? cfg.polishPrompt : buildTranslatePrompt(chunk.length, cfg && cfg.targetLang) + compactLines(chunk);
+    const prompt = cfg && cfg.polishPrompt ? cfg.polishPrompt : buildTranslatePrompt(chunk.length, cfg && cfg.targetLang, src) + compactLines(chunk);
     let answer = null;
     try {
       const r = await env.AI.run(WORKERS_AI_MODEL, {
         messages: [
-          { role: 'system', content: 'You translate English movie subtitles to Sinhala. Reply ONLY with numbered lines "n|සිංහල", one per input line, same numbers.' },
+          { role: 'system', content: 'You translate ' + srcName + ' movie subtitles to ' + tgtName + '. Reply ONLY with numbered lines "n|' + tgtName + '", one per input line, same numbers.' },
           { role: 'user', content: prompt },
         ],
         max_tokens: 4096,
@@ -658,6 +693,7 @@ async function translateWithFailover(env, items, kvGet, kvPut, cfg, now) {
         const paTripsNow = id === 'pa' && pe.status >= 400;
         if (pe.quota || paTripsNow) {
           await tripBreaker(kvPut, id, now);
+          recordEvent('provider', id, 'tripped', pe.status, 0, 'circuit breaker open 10 min');
           break; // failover immediately — the next provider takes the batch
         }
         attempt++;
@@ -666,6 +702,7 @@ async function translateWithFailover(env, items, kvGet, kvPut, cfg, now) {
       }
     }
   }
+  recordEvent('provider', 'chain', 'error', null, 0, errors.join(' | '));
   const err = new Error('all translation providers failed — ' + errors.join(' | ').slice(0, 400));
   err.allFailed = true;
   err.errors = errors;
@@ -676,7 +713,7 @@ export {
   PROVIDERS, DEFAULT_CHAIN, GEMINI_MODEL_WATERFALL,
   compactLines, parseNumbered, parseNumberedMulti, ProviderError,
   chainOf, providerStatus, translateWithFailover, providerServesLang,
-  breakerRemaining, tripBreaker, utcDate,
+  breakerRemaining, tripBreaker, utcDate, sourceLangOf, unwrapNumbered,
   paTranslateCues, azureTranslateCues, googleV3TranslateCues, geminiTranslateCues, workersAiTranslateCues,
   buildTranslatePrompt, escapeForPa, unescapeFromPa, paConfigured, paKeyOf, paEnabled,
 };

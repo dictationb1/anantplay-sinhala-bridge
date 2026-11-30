@@ -1,36 +1,49 @@
-/* AnantPlay Sinhala Subtitle Bridge — Cloudflare Worker v4 (zero-fork edition).
+/* AnantPlay Sinhala Subtitle Bridge — Cloudflare Worker v5 (zero-fork edition).
  *
- * ── v4 (this upgrade) — multi-provider zero-429 engine ────────────────────────
- *   GET /api/resolve?title=Clayface[&type=movie|series][&season=&episode=]
- *        → IMDb id + clean title/year via Cinemeta (same service official AnantPlay uses).
- *   GET /subtitles/:type/:id.json[?season=&episode=&title=&fresh=1]
- *        → human Sinhala first (OpenSubtitles sin / SubDL si), else a multi-provider
- *          AI translation job: azure → google_v3 → gemini → workers_ai, automatic
- *          429 failover + KV circuit breakers + single-flight job locks.
- *   POST /api/subs-direct  {srt: "<full English .srt text>", name?}
- *        → NEW v4: translate a cast-supplied English subtitle directly (AnantPlay's
- *          own `subs` extra / a side-loaded file). Same deterministic cache: the
- *          same text is translated once, forever.
- *   GET /api/paired/:jobId.json
- *        → compact {i,t0,t1,en,enf,si} cue array — the Player's <10 ms cue-lock data.
- *   GET /sub/<token>.srt — real HTTP 200 UTF-8 SRT; 202 {status,progress,eta_sec}
- *        while a job's Sinhala file is still translating (deterministic token).
- *   GET /api/status — storage mode + which provider secrets are configured
- *        (booleans only) + a LOUD warning when KV is missing.
+ * ── v5 (this upgrade) — ONE URL, update-proof, official-AnantPlay native ─────
+ *   GET /manifest.json
+ *        → a valid Stremio v3 manifest (resources: subtitles, idPrefixes: tt).
+ *        Paste https://<worker>/manifest.json ONCE into Official AnantPlay
+ *        (v2.27.1+): Settings → Player → Subtitle addon — nothing else.
+ *   GET /subtitles/:type/:id.json   [the pure path Official AnantPlay calls]
+ *        → {"subtitles":[…]} with lang "sin"/"tam"/"eng" + subtitleFileName,
+ *        ranked: Sri Lankan human → global human → Whisper-ai → auto-translated.
+ *        Handles tt123, tt123:1:2 and Stremio extra segments (videoHash=…).
+ *   GET /sub/<token>.srt
+ *        → real HTTP 200 UTF-8 SRT; 202 {status,progress,eta_sec} + Retry-After: 8
+ *        while the lazy-started translation runs (Official AnantPlay retries at
+ *        +10 s/+25 s: the base-nmt .srt lands ≤ 20–25 s inside its 35 s budget).
+ *        Token kinds: legacy 16-hex (v4) · v5 self-describing job/human tokens.
+ *   GET /api/resolve, GET /api/paired/:jobId.json, POST /api/subs-direct,
+ *        GET /api/search, POST /api/fetch-sub, POST /api/publish-srt
+ *        → kept from v4/v4.1 (the ?lang= 18-language API path is unchanged).
+ *   POST /api/transcribe
+ *        → the Whisper audio-to-SRT studio: an uploaded clip/track (≤ 10 MB,
+ *        audio content-types only) → timestamped .srt → auto-translated into
+ *        Sinhala + Tamil → published to SUBS_KV (optionally under an IMDb id,
+ *        which Official AnantPlay then finds automatically for every user).
+ *   GET /api/status — storage mode + provider booleans + the source fleet
+ *        + whisper providers (booleans only — never key material).
+ *   GET /api/diag — the 1-tap Troubleshoot & Report system (Dashboard Tab 4):
+ *        runtime + provider circuit breakers + the 9 adapters' last-seen
+ *        status from a bounded 25-event ring + optional ?probe=<tt…|title>
+ *        dry source check (HTTP codes, latencies, the 35 s AnantPlay budget).
+ *        Privacy-safe: zero keys/tokens/IPs, ready to share with AnantPlay.
  *   GET /health — liveness + storage warning (the app's Self-Test surfaces it).
  *
- * ── kept from v2.1/v3 (all tests preserved) ──────────────────────────────────
- *   Real HTTP 200 .srt URLs (/sub/<token>.srt); /api/search + /api/fetch-sub
- *   server-side with real User-Agent, gunzip/unzip (zip-bomb guard, __MACOSX/
- *   skipped, .. traversal rejected), BOM-less UTF-8 publish; strict subtitle-
- *   provider allowlist re-validated on every redirect hop; credentials/ports/
- *   IP-literals/private hosts rejected; 5 MB upstream + decompression caps.
+ * ── kept from v4.1/v4/v2.1 (all tests preserved) ────────────────────────────
+ *   Multi-provider failover (azure → google_v3 → keyless google_gtx-style pa →
+ *   gemini → workers_ai) with 10-minute KV circuit breakers, single-flight
+ *   job locks, resumable batches, two-stage cinema polish; real HTTP 200 .srt
+ *   URLs; server-side User-Agent; gunzip/unzip (zip-bomb guard, __MACOSX/
+ *   skipped, .. traversal rejected); strict subtitle-provider allowlist
+ *   re-validated on every redirect hop; credentials/ports/IP-literals/private
+ *   hosts rejected; 5 MB upstream + decompression caps.
  *
- * Storage: KV when bound (STRONGLY recommended: 100,000 reads + 1,000 writes
- * per day free forever — the permanent translation cache + job resume store).
- * Without KV the worker degrades to the Cache API + per-isolate Map and says
- * so LOUDLY in /health and /api/status (storageWarn) — jobs vanish on isolate
- * restarts and that must never be a mystery again.
+ * Storage: KV when bound (STRONGLY recommended) — the permanent translation
+ * cache + job resume store + the 6 h human-search cache. Without KV the worker
+ * degrades to the Cache API + per-isolate Map and says so LOUDLY in /health
+ * and /api/status (storageWarn).
  */
 
 import {
@@ -40,6 +53,8 @@ import {
   isSubtitleEntry, unzipBest, decompressAny, openSubsSearch, stremioOsSearch, subdlSearch,
   pirateLkSearch, fetchUpstreamSub, assertSafeUpstreamUrl, isPrivateHost, hostAllowed,
   safeFetchBytes, readStreamCapped, b64ToBytes, json, SRT_HEADERS, limits,
+  decodeV5Token, encodeV5Token as encodeV5TokenLib,
+  robotsDisallowsAll, parseVttCues, msToSrtTs, fetchPinnedPage, readPageText,
 } from './lib.js';
 
 import {
@@ -48,10 +63,20 @@ import {
   makeBatches, ensureSubtitleJob, resumeTranslationJob, getPaired, jobForToken,
   translateDirectSub, translateBatchRobust as pipelineTranslateBatchRobust,
   getJob, kvGet, kvPut, deterministicToken, acquireLock,
+  parseStremioId, stremioSubtitleEntries, langJobIdOf,
+  v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken,
 } from './pipeline.js';
-import { LANGUAGES, CHIP_LANGS, DEFAULT_LANG } from './languages.js';
-
+import { LANGUAGES, CHIP_LANGS, DEFAULT_LANG, pivotCandidatesFor } from './languages.js';
 import { chainOf, providerStatus, DEFAULT_CHAIN, geminiTranslateCues, paConfigured } from './providers.js';
+import { searchHumanSubsCached, sourceFleet } from './sources.js';
+import { diagBody, diagResponse, sourceHealth, providerHealth, runProbe } from './diag.js';
+import { recordEvent, ringEvents, ringLastFor, resetRing, scrubSecrets, redactEnvSecrets, diagLimits } from './ring.js';
+import {
+  isAudioType, transcribeAudio, groqConfigured, groqWhisperTranscribe, cuesToSrt,
+  segmentsToCues, wordsToCues, transcriptToCues,
+  MAX_TRANSCRIBE_BYTES,
+} from './transcribe.js';
+import { isKnownLang } from './languages.js';
 
 /** v3 API compat shim: the old tests call geminiTranslateBatch(env, key, model, items).
  *  v4 routes the same call through the provider with the key injected into env. */
@@ -84,6 +109,17 @@ export {
   translateDirectSub, getJob, kvGet, kvPut, deterministicToken, jobIdOf, handleRequest,
   acquireLock, providerStatus, chainOf, geminiTranslateCues, geminiTranslateBatch,
   translateBatchRobust,
+  // v5 (functions only — workerd rejects exported constants)
+  parseStremioId, stremioSubtitleEntries, langJobIdOf, sourceFleet, searchHumanSubsCached,
+  v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken,
+  isAudioType, transcribeAudio, groqWhisperTranscribe, groqConfigured, segmentsToCues, wordsToCues, transcriptToCues, cuesToSrt,
+  encodeV5TokenLib as encodeV5Token, decodeV5Token,
+  robotsDisallowsAll, parseVttCues, msToSrtTs,
+  manifestBody, listSubtitles, transcribeRequest,
+  // v5 troubleshooting & diagnostics (functions only — workerd-safe)
+  diagBody, diagResponse, sourceHealth, providerHealth, runProbe,
+  recordEvent, ringEvents, ringLastFor, resetRing,
+  scrubSecrets, redactEnvSecrets, diagLimits, fetchPinnedPage, readPageText,
 };
 
 /** The storage warning string — the SAME text in /health and /api/status so the
@@ -93,8 +129,17 @@ function storageWarn(env) {
   return '⚠ storage=cache+memory: SUBS_KV is NOT bound. Translation jobs live only inside one isolate — they VANISH on restart (token cold / isolate miss) and finished subs are per-colo 24h only. Fix (free forever): npx wrangler kv namespace create SUBS_KV → paste the id into wrangler.toml [[kv_namespaces]] → npx wrangler deploy';
 }
 
+/** The user's live Sri Lanka TV index repo (dictationb1/srilanka-anantplay).
+ *  The two entries below mirror its index.json EXACTLY (same ids, same https
+ *  URLs) so adding the Bridge combined index also brings in Sri Lankan TV:
+ *  the category playlist (with the language playlist in `languages`, the
+ *  field Sources.java reads) + the official broadcaster live sites. */
+const SL_TV_BASE = 'https://raw.githubusercontent.com/dictationb1/srilanka-anantplay/main';
+
 /** The dynamic index/sites/deeplinks JSONs — generated from the LIVE host, so there is
- * never a placeholder YOUR-HOST to forget. Shapes verified against AnantPlay v2.23.1. */
+ * never a placeholder YOUR-HOST to forget. Shapes verified against AnantPlay
+ * v2.27.1 (Sources.parseIndex: http(s) urls, dedupe by url, known types only;
+ * SourcesActivity.webAddress #38). Zero duplicate ids/urls. */
 function catalogRoutes(url) {
   const origin = url.origin;
   const host = String(url.hostname || '').replace(/^www\./, '');
@@ -113,8 +158,23 @@ function catalogRoutes(url) {
     type: 'deeplinks',
     url: origin + '/deeplinks.json',
   };
+  const slTvPlaylist = {
+    id: 'sl-iptv-all',
+    name: 'Sri Lanka IPTV Playlist',
+    description: 'Sri Lankan TV channels — curated direct streams by category, country and language.',
+    type: 'playlist',
+    url: SL_TV_BASE + '/srilanka_category.m3u',
+    languages: SL_TV_BASE + '/srilanka_language.m3u',
+  };
+  const slTvSites = {
+    id: 'sl-official-live-sites',
+    name: 'Sri Lanka Official Live Sites',
+    description: 'Official Sri Lankan broadcaster live sites (Rupavahini, Derana, …) with mirrors.',
+    type: 'sites',
+    url: SL_TV_BASE + '/srilanka_sites.json',
+  };
   return {
-    '/index.json': { name: 'Sinhala Subtitle Bridge', sources: [source, deeplinkSource] },
+    '/index.json': { name: 'Sinhala Subtitle Bridge + Sri Lanka TV', sources: [source, deeplinkSource, slTvPlaylist, slTvSites] },
     '/sites.json': {
       rows: { more: [site] },
       languages: { 'Sinhala': [{ ...site }] },
@@ -129,6 +189,229 @@ function catalogRoutes(url) {
   };
 }
 
+/** v5: the Stremio v3 manifest Official AnantPlay (v2.27.1+) and every
+ *  Stremio-shaped client validates. Subs.addonUrl() strips the /manifest.json
+ *  suffix itself, so pasting this ONE URL is the entire setup. */
+function manifestBody(origin) {
+  return {
+    id: 'anantplay.si.subs.bridge',
+    name: 'AnantPlay Sinhala/Tamil Subtitle Bridge',
+    description: 'සිංහල + தமிழ் උපසිරැසි — Sri Lankan human subtitles (PirateLK, Zoom, Baiscope, SubZ, OpenSubtitles, TheSubtitleDB) first, then instant auto-translation, plus a Whisper audio-to-SRT studio. One URL for every device.',
+    version: PIPELINE_VERSION,
+    resources: ['subtitles'],
+    types: ['movie', 'series'],
+    idPrefixes: ['tt'],
+    url: origin,
+    behaviorHints: { configurable: false },
+  };
+}
+
+/** cinemetaContext through the pipeline's kv accessors (title resolution). */
+async function cinemetaContextViaKv(env, type, imdb) {
+  const { cinemetaContext } = await import('./cinema.js');
+  return cinemetaContext(env, type === 'series' ? 'series' : 'movie', imdb,
+    (k) => kvGet(env, k), (k, v) => kvPut(env, k, v));
+}
+
+/** v5: GET /subtitles/:type/:id.json — the PURE path Official AnantPlay calls
+ *  (Subs.find() sends NO query params). Builds the ranked `subtitles` array:
+ *    Sinhala group (Sri Lankan human → global human → Whisper-ai → auto-translated)
+ *    Tamil group (same order) · English (human/Whisper-ai only).
+ *  The whole human search is KV-cached per title for 6 h; the auto entries are
+ *  deterministic self-describing tokens, so the listing stays cacheable while
+ *  the download lazily starts the exact job it names. */
+async function listSubtitles(url, env, request, type, idSeg) {
+  const vid = parseStremioId(idSeg);
+  if (!vid) return json({ ok: false, error: 'bad id (want tt1234567 or tt1234567:1:2)', subtitles: [] }, 400);
+  const { imdb, season, episode } = vid;
+  // a title for the Lankan search boxes — Cinemeta, KV-cached 30 days
+  let titleHint = String(url.searchParams.get('title') || '').slice(0, 120);
+  if (!titleHint) {
+    try {
+      const meta = await cinemetaContextViaKv(env, type, imdb);
+      titleHint = String((meta && meta.title) || '').slice(0, 120);
+    } catch (e) { /* the Lankan legs simply stay off without a title */ }
+  }
+  const fleet = await searchHumanSubsCached(env, {
+    type, imdb, season, episode, title: titleHint,
+    wantOsCodes: ['sin', 'tam', 'eng'],
+    subdlKey: String(request.headers.get('X-SubDL-Key') || ''),
+    subsourceKey: String(request.headers.get('X-Subsource-Key') || ''),
+    fresh: url.searchParams.get('fresh') === '1',
+  });
+  // the auto-entry visibility: hidden ONLY when a job proved there is no source
+  const jobStates = {};
+  for (const langCode of ['si', 'ta']) {
+    const job = await getJob(env, langJobIdOf(type, imdb, season, episode, langCode)).catch(() => null);
+    jobStates[langCode] = job && job.status === 'error' && job.errorCode === 'no-source' ? 'no-source' : (job ? job.status : null);
+  }
+  const entries = stremioSubtitleEntries(url.origin, {
+    type, imdb, season, episode, human: fleet.byLang, jobStates,
+  });
+  return json({
+    ok: true, version: PIPELINE_VERSION, subtitles: entries,
+    cacheMaxAge: 300, staleRevalidate: 3600, failed: fleet.failed,
+  }, 200, { 'Cache-Control': 'public, max-age=300, stale-while-revalidate=3600' });
+}
+
+/** v5: POST /api/transcribe — the Whisper audio-to-SRT studio request handler.
+ *  multipart/form-data (audio file [+ langs] [+ imdb] [+ name]) or JSON
+ *  {b64, mime, langs?, imdb?, name?}. Caps: one file, ≤ 10 MB, audio content
+ *  types only. Transcribes → timestamped .srt → auto-translates into si + ta
+ *  (or the requested registry languages) → publishes to SUBS_KV, optionally
+ *  bound to the IMDb id so Official AnantPlay's listing finds it automatically. */
+async function transcribeRequest(request, env, ctx) {
+  const ctype = String(request.headers.get('content-type') || '');
+  let bytes = null, mime = '', langs = ['si', 'ta'], imdb = '', name = 'whisper-clip';
+  try {
+    if (ctype.indexOf('multipart/form-data') === 0) {
+      const form = await request.formData();
+      const f = form.get('file') || form.get('audio');
+      if (!f || typeof f.arrayBuffer !== 'function') return json({ ok: false, error: 'no file field (multipart: file, optional langs, imdb, name)' }, 400);
+      if (typeof f.size === 'number' && f.size > MAX_TRANSCRIBE_BYTES) return json({ ok: false, error: 'audio too large (10 MB max per request — split longer audio into chunks)' }, 413);
+      mime = String(f.type || '');
+      bytes = new Uint8Array(await f.arrayBuffer());
+      const langsIn = String(form.get('langs') || '').trim();
+      if (langsIn) langs = langsIn.split(',').map((s) => s.trim()).filter((l) => isKnownLang(l));
+      imdb = String(form.get('imdb') || '').trim();
+      name = String(form.get('name') || name).slice(0, 100);
+    } else {
+      let body;
+      try { body = await request.json(); } catch (e) { return json({ ok: false, error: 'bad json (or use multipart/form-data with a file field)' }, 400); }
+      if (typeof body.b64 !== 'string' || !body.b64) return json({ ok: false, error: 'missing "b64" (base64 audio) or use multipart' }, 400);
+      if (body.b64.length > Math.ceil((MAX_TRANSCRIBE_BYTES * 4) / 3) + 1024) return json({ ok: false, error: 'audio too large (10 MB max per request)' }, 413);
+      try { bytes = b64ToBytes(body.b64); } catch (e) { return json({ ok: false, error: 'bad base64' }, 400); }
+      mime = String(body.mime || body.type || '');
+      if (Array.isArray(body.langs)) langs = body.langs.map(String).filter((l) => isKnownLang(l));
+      else if (typeof body.langs === 'string' && body.langs.trim()) langs = body.langs.split(',').map((s) => s.trim()).filter((l) => isKnownLang(l));
+      imdb = String(body.imdb || '').trim();
+      name = String(body.name || name).slice(0, 100);
+    }
+  } catch (e) {
+    return json({ ok: false, error: 'bad request: ' + String(e && e.message ? e.message : e).slice(0, 120) }, 400);
+  }
+  if (!bytes || !bytes.length) return json({ ok: false, error: 'empty audio' }, 400);
+  if (bytes.length > MAX_TRANSCRIBE_BYTES) return json({ ok: false, error: 'audio too large (10 MB max per request)' }, 413);
+  if (!isAudioType(mime)) return json({ ok: false, error: 'not an audio content type: ' + (mime || '(none)') + ' — send audio/mpeg, audio/wav, audio/mp4, video/mp4 …' }, 415);
+  if (imdb && !/^tt\d{4,10}$/.test(imdb)) return json({ ok: false, error: 'bad imdb (want tt1234567)' }, 400);
+  if (!langs.length) langs = ['si', 'ta'];
+
+  // 1. transcribe (Groq whisper-large-v3-turbo → Workers AI whisper*)
+  let out;
+  try {
+    out = await transcribeAudio(env, request.headers, bytes, mime);
+  } catch (e) {
+    return json({ ok: false, error: String(e && e.message ? e.message : e).slice(0, 300) }, e.noProvider ? 501 : 502);
+  }
+  if (!out.cues.length) return json({ ok: false, error: 'transcription produced no timed cues (try a clip with clearer speech)' }, 422);
+
+  // 2. the transcript .srt (the Whisper-ai file — always published)
+  const srcSrt = toCleanSrt(reassembleSrt(out.cues)).text;
+  const origin = new URL(request.url).origin;
+  const srcToken = (await sha256Hex('whisper|' + srcSrt)).slice(0, 16);
+  await publishSrt(env, srcSrt, { token: srcToken, permanent: true });
+  const result = {
+    ok: true, provider: out.provider, cues: out.cues.length,
+    transcript: { token: srcToken, url: origin + '/sub/' + srcToken + '.srt', lang: 'eng' },
+    langs: {},
+  };
+
+  // 3. auto-translate into every requested language through the failover chain
+  for (const lang of langs) {
+    if (lang === 'en') continue;   // the transcript itself is the English file
+    const r = await translateDirectSub(env, ctx, srcSrt, { name, lang });
+    if (r.job && r.job.status) {
+      const rec = {
+        status: r.job.status,
+        url: origin + '/sub/' + (r.job.siToken || r.job.enToken) + '.srt',
+        token: r.job.siToken || null,
+        jobId: r.job.id,
+      };
+      result.langs[lang] = rec;
+      // the background tail: the translation finishes, THEN the optional IMDb
+      // bind republishes the finished .srt under the listing's deterministic
+      // token so every AnantPlay user gets it automatically
+      let bg = r.started || Promise.resolve();
+      if (imdb) bg = bg.then(() => bindWhisperJobToImdb(env, imdb, lang, rec, srcToken, origin));
+      if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(bg.catch(() => {}));
+    } else {
+      result.langs[lang] = { status: 'error', error: String((r && (r.badRequest || r.needsKey)) || 'translation failed').slice(0, 200) };
+    }
+  }
+  if (imdb) result.imdb = imdb;   // the bind lands in the background (rec.imdbBound)
+  return json(result);
+}
+
+/** Publish a whisper job's artifacts under the IMDb id so the pure listing
+ *  (listSubtitles) serves them as whisper-ai tier entries automatically. */
+async function bindWhisperJobToImdb(env, imdb, lang, rec, srcToken, origin) {
+  try {
+    const job = await getJob(env, rec.jobId).catch(() => null);
+    if (!job || !job.siToken) return;
+    const text = await getSrt(env, job.siToken);
+    if (!text) return;
+    const imdbJobId = langJobIdOf('movie', imdb, 0, 0, lang);
+    const siToken = await deterministicToken('si', imdbJobId);
+    await publishSrt(env, text, { token: siToken, permanent: true });
+    await kvPut(env, 'subjob:' + siToken, imdbJobId);
+    const { putJob } = await import('./pipeline.js');
+    await putJob(env, {
+      id: imdbJobId, type: 'movie', imdb, season: 0, episode: 0,
+      status: 'done', source: 'human', provider: 'whisper:' + job.provider,
+      release: 'Whisper-transcribed + auto-translated', cues: parseSrtCues(text).length,
+      siToken, enToken: srcToken, lang, quality: 'ai-transcribed', polishStatus: 'off',
+      ai: true, createdAt: Date.now(),
+    });
+    rec.imdbBound = true;
+    rec.url = origin + '/sub/' + siToken + '.srt';
+    rec.token = siToken;
+  } catch (e) { /* best-effort bind — the direct URLs still work */ }
+}
+
+/** v5: the HTTP-202 "still translating" body + Retry-After: 8 (Official
+ *  AnantPlay's SubFetch.openDownload turns a 202 into RetryLaterException and
+ *  PlayerActivity refetches at +10 s / +25 s — the ≤ 35 s budget). */
+function pendingResponse(job) {
+  const done = job.done || 0, total = job.total || 1;
+  const eta = job.startedAt && done > 0
+    ? Math.max(1, Math.round(((Date.now() - job.startedAt) / done) * (total - done) / 1000))
+    : 20;
+  return json({
+    status: 'translating', progress: +(done / total).toFixed(3), done, total,
+    eta_sec: eta, provider: job.provider || null, jobId: job.id,
+  }, 202, { 'Retry-After': '8', 'Cache-Control': 'no-store' });
+}
+
+/** v5: the UTF-8 .srt 200 with the two-stage quality headers. `job` may be a
+ *  full pipeline job record or the compact {lang, quality, provider, release}
+ *  shape the v5 human-token path passes. */
+function srtResponse(request, text, job) {
+  const h = { ...SRT_HEADERS };
+  if (job) {
+    h['X-Sub-Quality'] = String(job.quality || (job.status === 'done' && job.source === 'human' ? 'human' : 'base-nmt'));
+    h['X-Polish-Status'] = String(job.polishStatus || (job.status === 'done' ? 'off' : 'pending'));
+    h['X-Sub-Lang'] = String(job.lang || 'si');
+    if (job.provider && job.provider !== 'bridge-cache') h['X-Sub-Source'] = String(job.provider).slice(0, 40);
+    h['Access-Control-Expose-Headers'] = 'X-Sub-Quality, X-Polish-Status, X-Sub-Lang, X-Sub-Source';
+  }
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers: h });
+  return new Response(text, { status: 200, headers: h });
+}
+
+/** v5: record a negative job (no-source / needs-key) so the lazy-start retries
+ *  do not re-search the whole fleet on every poll, and the listing can hide
+ *  the auto entry when there is provably nothing to translate. */
+async function negativeJob(env, jobId, lang, errorCode, error) {
+  const { putJob } = await import('./pipeline.js');
+  await putJob(env, {
+    id: jobId, type: jobId.split(':')[0], imdb: jobId.split(':')[1] || null,
+    season: 0, episode: 0, status: 'error', errorCode, lang,
+    error: String(error || errorCode).slice(0, 300),
+    siToken: null, enToken: null, cues: 0, source: 'none',
+    quality: null, polishStatus: 'off', createdAt: Date.now(),
+  }).catch(() => {});
+}
+
 /** Shape the pipeline result into the /subtitles/:type/:id.json body (Stremio-addon
  * compatible `subtitles` array included, so the bridge can also be added as a plain
  * subtitle source for any Stremio-shaped client). */
@@ -141,13 +424,16 @@ function subtitleJobBody(origin, job) {
     lang: job.lang || 'si',
     quality: job.quality || (job.status === 'done' ? (job.source === 'human' ? 'human' : 'base-nmt') : null),
     polishStatus: job.polishStatus || (job.status === 'done' ? 'off' : null),
+    // v5: the pivot source language (en | hi | ta/si | es | fr | ko | ja)
+    sourceLang: job.sourceLang || 'en',
   };
   if (job.status === 'done') {
     base.si = { url: origin + '/sub/' + job.siToken + '.srt', token: job.siToken, lang: 'sin' };
     base.en = job.enToken ? { url: origin + '/sub/' + job.enToken + '.srt', token: job.enToken, lang: 'eng' } : null;
     base.paired = '/api/paired/' + job.id + '.json';
-    base.subtitles = [{ id: job.id + ':sin', url: base.si.url, lang: 'sin' }];
-    if (base.en) base.subtitles.push({ id: job.id + ':eng', url: base.en.url, lang: 'eng' });
+    const fileName = (job.release || job.imdb || 'subtitle').replace(/\.srt$/, '') + '.' + (job.lang || 'si') + '.srt';
+    base.subtitles = [{ id: job.id + ':sin', url: base.si.url, lang: 'sin', subtitleFileName: fileName }];
+    if (base.en) base.subtitles.push({ id: job.id + ':eng', url: base.en.url, lang: 'eng', subtitleFileName: (job.release || job.imdb || 'subtitle') + '.en.srt' });
     return base;
   }
   if (job.status === 'translating') {
@@ -160,7 +446,9 @@ function subtitleJobBody(origin, job) {
     base.si = { url: origin + '/sub/' + job.siToken + '.srt', token: job.siToken, lang: 'sin' }; // deterministic: 202 until done
     base.en = job.enToken ? { url: origin + '/sub/' + job.enToken + '.srt', token: job.enToken, lang: 'eng' } : null;
     base.paired = '/api/paired/' + job.id + '.json';
-    base.subtitles = []; // Stremio clients expect an empty list, not an error
+    // Stremio clients get the deterministic entry now; its URL 202s until the
+    // base .srt is published (AnantPlay's own 202-retry contract, from the other end)
+    base.subtitles = [{ id: job.id + ':sin', url: base.si.url, lang: 'sin', subtitleFileName: (job.release || job.imdb || 'subtitle') + '.' + (job.lang || 'si') + '.srt' }];
     return base;
   }
   base.ok = false;
@@ -181,8 +469,8 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-SubDL-Key, X-Gemini-Key, X-Gemini-Model',
-        'Access-Control-Expose-Headers': 'X-Sub-Quality, X-Polish-Status, X-Sub-Lang',
+        'Access-Control-Allow-Headers': 'Content-Type, X-SubDL-Key, X-Gemini-Key, X-Gemini-Model, X-Subsource-Key, X-Groq-Key',
+        'Access-Control-Expose-Headers': 'X-Sub-Quality, X-Polish-Status, X-Sub-Lang, X-Sub-Source, Retry-After',
         'Access-Control-Max-Age': '86400',
       },
     });
@@ -196,6 +484,12 @@ async function handleRequest(request, env, ctx) {
       storage: env && env.SUBS_KV ? 'kv' : 'cache+memory',
       storageWarn: warn || undefined,
       providers: providerStatus(env),
+      // v5: the unified human-source fleet + the whisper providers (booleans only)
+      sources: sourceFleet(),
+      whisper: {
+        groq: groqConfigured(env, request.headers),
+        workers_ai: !!(env && env.AI && typeof env.AI.run === 'function'),
+      },
       // v4.1: multi-language engine state
       languages: { count: Object.keys(LANGUAGES).length, default: 'si', chips: CHIP_LANGS },
       chainSi: chainOf(env, 'si'),
@@ -215,12 +509,23 @@ async function handleRequest(request, env, ctx) {
         google_v3: !!(env && env.GOOGLE_V3_KEY),
         gemini: !!(env && env.GEMINI_API_KEY),
         subdl: !!(env && env.SUBDL_API_KEY),
+        subsource: !!(env && env.SUBSOURCE_API_KEY),
+        groq: !!(env && env.GROQ_API_KEY),
         workers_ai: !!(env && env.AI),
       },
       providers: providerStatus(env),
       translationChain: chainOf(env, 'si'),
       defaultChain: DEFAULT_CHAIN,
       limits: l,
+      // v5: the unified human-source fleet + whisper providers (booleans only)
+      sources: sourceFleet(),
+      pivotOrder: pivotCandidatesFor('si'),
+      whisper: {
+        groq: groqConfigured(env, request.headers),
+        workers_ai: !!(env && env.AI && typeof env.AI.run === 'function'),
+        models: ['whisper-large-v3-turbo (Groq)', '@cf/openai/whisper-large-v3-turbo', '@cf/openai/whisper'],
+        maxTranscribeBytes: l.maxTranscribeBytes,
+      },
       // v4.1: the registry + the per-language chains the player's picker uses
       languages: Object.keys(LANGUAGES).map((c) => ({ code: c, ...LANGUAGES[c] })),
       chainsByLang: Object.fromEntries(CHIP_LANGS.concat(['hi', 'zh-CN', 'ur']).map((c) => [c, chainOf(env, c)])),
@@ -229,41 +534,116 @@ async function handleRequest(request, env, ctx) {
     });
   }
 
+  // ── v5: the 1-tap troubleshooting & diagnostic log (Dashboard Tab 4) ──
+  // Zero secret leaks: the body is pattern-scrubbed AND every configured
+  // secret env value is redacted from the final JSON (diag.js + ring.js).
+  // ?probe=tt0133093 (or a title) runs a DRY per-source check with real HTTP
+  // codes + latencies against Official AnantPlay's ~35 s 202-retry budget.
+  if (p === '/api/diag' && (request.method === 'GET' || request.method === 'HEAD')) {
+    const body = await diagBody(env, request, url);
+    return diagResponse(body, env, request);
+  }
+
+  // ── v5: the manifest (the ONE URL pasted into Official AnantPlay) ──
+  if (p === '/manifest.json' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return json(manifestBody(url.origin));
+  }
+
   // ── the REAL subtitle delivery (the BUG #1 fix) ──
-  const subMatch = /^\/sub\/([0-9a-f]{16})\.srt$/.exec(p);
+  // v5 token kinds: legacy 16-hex (v4) · v5 self-describing job tokens (the
+  // listing's auto entries) · v5 human tokens (one upstream human file).
+  const subMatch = /^\/sub\/([A-Za-z0-9_-]{8,700})\.srt$/.exec(p);
   if (subMatch) {
+    const token = subMatch[1];
+    const extraHosts = env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [];
+
+    // 1. a stored .srt (legacy tokens + already-fetched human/job artifacts)
     let text = null;
     try {
-      text = await getSrt(env, subMatch[1]);
+      text = await getSrt(env, token);
     } catch (e) {
       text = null;
     }
     if (text === null) {
-      // a pipeline job token? → the deterministic 202-progress contract
-      const job = await jobForToken(env, subMatch[1]);
-      if (job && job.status === 'translating') {
-        const done = job.done || 0, total = job.total || 1;
-        const eta = job.startedAt && done > 0 ? Math.max(1, Math.round(((Date.now() - job.startedAt) / done) * (total - done) / 1000)) : null;
-        return json({ status: 'translating', progress: +(done / total).toFixed(3), done, total, eta_sec: eta, provider: job.provider || null }, 202);
+      // 2. a v5 self-describing token?
+      const payload = decodeV5Token(token);
+      const jobTok = payload ? decodeV5JobToken(payload) : null;
+      if (jobTok) {
+        // ── the v5 job flow: done → 200 · translating → 202 (+Retry-After) ·
+        //    none → LAZY START in ctx.waitUntil → instant 202. Official
+        //    AnantPlay retries at +10 s/+25 s (35 s budget): the base-nmt .srt
+        //    lands ≤ 20–25 s. A permanently source-less job → 404 (drop it).
+        const jobId = langJobIdOf(jobTok.type, jobTok.imdb, jobTok.season, jobTok.episode, jobTok.lang);
+        let job = null;
+        try { job = await getJob(env, jobId); } catch (e) { job = null; }
+        const stale = job && job.status === 'error' && job.errorCode !== 'no-source'
+          && Date.now() - (job.updatedAt || 0) > 60000;
+        if (job && job.status === 'done' && job.siToken) {
+          const done = await getSrt(env, job.siToken).catch(() => null);
+          if (done !== null) return srtResponse(request, done, job);
+          // the artifact vanished (KV eviction): fall through to a lazy restart
+        }
+        if (job && job.status === 'translating') return pendingResponse(job);
+        if (job && job.status === 'error') {
+          if (!stale) {
+            if (job.errorCode === 'no-source') {
+              return new Response('no subtitle source found in any language for this title\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' } });
+            }
+            return json({ status: 'error', error: job.error || 'job failed', jobId }, 410, { 'Retry-After': '30' });
+          }
+          // stale non-final error → let the lazy start below try again
+        }
+        // lazy start: kick the full pipeline (human fleet → pivot source →
+        // translate) in the background and answer 202 immediately
+        const started = ensureSubtitleJob(env, ctx, {
+          type: jobTok.type, imdb: jobTok.imdb, season: jobTok.season, episode: jobTok.episode,
+          lang: jobTok.lang, fresh: false,
+          subdlKey: request.headers.get('X-SubDL-Key') || '',
+          subsourceKey: request.headers.get('X-Subsource-Key') || '',
+          headers: request.headers,
+        }).then((r) => {
+          if (r && r.needsKey) return negativeJob(env, jobId, jobTok.lang, 'needs-key', r.needsKey);
+          if (r && r.notFound && r.errorCode === 'no-source') return negativeJob(env, jobId, jobTok.lang, 'no-source', r.error);
+          if (r && r.started) return r.started;
+        }).catch(() => {});
+        if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(started);
+        return json({ status: 'translating', progress: 0, done: 0, total: null, eta_sec: 20, jobId, lang: jobTok.lang }, 202, { 'Retry-After': '8' });
       }
-      if (job && job.status === 'error') {
-        return json({ status: 'error', error: job.error || 'job failed' }, 410);
+      const humanTok = payload ? decodeV5HumanToken(payload) : null;
+      if (humanTok) {
+        // ── the v5 human flow: fetch the ONE upstream file (SSRF re-validated
+        //    here — the token payload is attacker-writable by design), verify,
+        //    publish permanently, serve 200. Every later fetch is a KV hit.
+        let upstream;
+        try {
+          upstream = assertSafeUpstreamUrl(humanTok.url, { allowHttp: false, extraHosts });
+        } catch (e) {
+          return json({ ok: false, error: 'blocked upstream: ' + String(e && e.message ? e.message : e) }, 400);
+        }
+        try {
+          const body = await fetchUpstreamSub(upstream.toString(), { allowHttp: false, extraHosts });
+          await publishSrt(env, body, { token, permanent: true });
+          return srtResponse(request, body, {
+            lang: humanTok.osLang, quality: 'human', provider: 'bridge-cache',
+            release: humanTok.release,
+          });
+        } catch (e) {
+          return new Response('upstream subtitle failed: ' + String(e && e.message ? e.message : e).slice(0, 160) + '\n', {
+            status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
+          });
+        }
       }
+      // 3. legacy 16-hex token → the v4 subjob mapping (202-progress contract)
+      const job = await jobForToken(env, token).catch(() => null);
+      if (job && job.status === 'translating') return pendingResponse(job);
+      if (job && job.status === 'error') return json({ status: 'error', error: job.error || 'job failed' }, 410);
       return new Response('subtitle expired or not found\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' } });
     }
     {
       // v4.1 two-stage headers: the player hot-swaps when quality flips to
       // cinema-polished (X-Polish-Status: pending → done)
-      const job = await jobForToken(env, subMatch[1]).catch(() => null);
-      const h = { ...SRT_HEADERS };
-      if (job) {
-        h['X-Sub-Quality'] = String(job.quality || (job.status === 'done' && job.source === 'human' ? 'human' : 'base-nmt'));
-        h['X-Polish-Status'] = String(job.polishStatus || (job.status === 'done' ? 'off' : 'pending'));
-        h['X-Sub-Lang'] = String(job.lang || 'si');
-        h['Access-Control-Expose-Headers'] = 'X-Sub-Quality, X-Polish-Status, X-Sub-Lang';
-      }
-      if (request.method === 'HEAD') return new Response(null, { status: 200, headers: h });
-      return new Response(text, { status: 200, headers: h });
+      const job = await jobForToken(env, token).catch(() => null);
+      return srtResponse(request, text, job || null);
     }
   }
 
@@ -288,26 +668,51 @@ async function handleRequest(request, env, ctx) {
     return json({ ok: true, type, imdb: hit.imdb, name: hit.name, year: hit.year, season, episode });
   }
 
-  // ── the Player's main endpoint (Stremio-addon shaped) ──
-  const subsMatch = /^\/subtitles\/(movie|series)\/(tt\d{4,10})(?:\.json)?$/.exec(p);
-  if (subsMatch && request.method === 'GET') {
+  // ── the Player's main endpoint ──
+  // v5: the PURE path (NO query params — exactly what Official AnantPlay's
+  // Subs.find() requests) serves the ranked AnantPlay listing. ANY recognized
+  // query param (lang/title/fresh/season/episode — our own dashboard, the v4
+  // labs and the 18-language API) keeps the v4.1 ensureSubtitleJob body.
+  const m = /^\/subtitles\/(movie|series)\/(.+)$/.exec(p);
+  if (m && request.method === 'GET') {
+    const type = m[1] === 'series' ? 'series' : 'movie';
+    // strip a trailing .json, then split the FIRST path segment: the id; the
+    // rest are Stremio extra segments (videoHash=…) — accepted, not needed
+    let rest = m[2].replace(/\.json$/i, '');
+    const slash = rest.indexOf('/');
+    const idSeg = slash >= 0 ? rest.slice(0, slash) : rest;
+    const hasQuery = ['lang', 'title', 'fresh', 'season', 'episode', 'register', 'videoRelease', 'filename'].some((k) => url.searchParams.get(k) !== null);
+    if (!hasQuery) {
+      // the AnantPlay listing (ranked human → whisper-ai → auto-translated)
+      return await listSubtitles(url, env, request, type, idSeg);
+    }
+    const vid = parseStremioId(idSeg);
+    if (!vid) return json({ ok: false, error: 'bad id (want tt1234567 or tt1234567:1:2)', subtitles: [] }, 400);
+    const qsSeason = url.searchParams.get('season');
+    const qsEpisode = url.searchParams.get('episode');
     const r = await ensureSubtitleJob(env, ctx, {
-      type: subsMatch[1],
-      imdb: subsMatch[2],
-      season: url.searchParams.get('season'),
-      episode: url.searchParams.get('episode'),
+      type,
+      imdb: vid.imdb,
+      season: qsSeason !== null ? qsSeason : (vid.season || undefined),
+      episode: qsEpisode !== null ? qsEpisode : (vid.episode || undefined),
       title: url.searchParams.get('title') || '',
       fresh: url.searchParams.get('fresh') === '1',
       subdlKey: request.headers.get('X-SubDL-Key') || '',
+      subsourceKey: request.headers.get('X-Subsource-Key') || '',
       lang: url.searchParams.get('lang') || 'si',          // v4.1: any registry language
       register: url.searchParams.get('register') || 'auto', // v4.1: auto|spoken|formal
       headers: request.headers,
     });
-    if (r.badRequest) return json({ ok: false, error: r.badRequest }, 400);
+    if (r.badRequest) return json({ ok: false, error: r.badRequest, subtitles: [] }, 400);
     if (r.started && ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(r.started);
     if (r.needsKey) return json({ ok: false, status: 'needs-key', error: r.needsKey, subtitles: [] });
     if (r.notFound) return json({ ok: false, status: 'not-found', error: r.error || 'no subtitle found', hints: r.hints || [], subtitles: [] });
     return json(subtitleJobBody(url.origin, r.job));
+  }
+
+  // ── v5: the Whisper audio-to-SRT studio ──
+  if (p === '/api/transcribe' && request.method === 'POST') {
+    return await transcribeRequest(request, env, ctx);
   }
 
   // ── NEW v4: translate a cast-supplied English .srt directly ──

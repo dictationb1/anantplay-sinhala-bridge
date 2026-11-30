@@ -22,7 +22,10 @@ const MAX_REDIRECTS = 3;
 const UPSTREAM_TIMEOUT_MS = 15000;
 const CACHE_STORE_ORIGIN = 'https://si-bridge-substore.invalid';
 
-/** Subtitle providers the bridge is allowed to download from. Subdomains match too. */
+/** Subtitle providers the bridge is allowed to download from. Subdomains match too.
+ * v5: the unified Sri Lankan human-source fleet + the global providers official
+ * AnantPlay v2.27.1 itself searches (SubOs.java: opensubtitles, TheSubtitleDB,
+ * SubDL, Subsource) + the Stremio OpenSubtitles addon CDN. */
 const DEFAULT_ALLOWED_HOSTS = [
   'opensubtitles.org',
   'opensubtitles.com',
@@ -30,9 +33,61 @@ const DEFAULT_ALLOWED_HOSTS = [
   'subdl.com',
   'subdl.org',
   'piratelk.com',
+  // v5 unified sources
+  'zoom.lk',
+  'baiscope.lk',
+  'subz.lk',
+  'thesubtitledb.org',
+  'subsource.net',
 ];
 
+/** v5: every human-source search leg is bounded to 4 s (the whole listing must
+ * answer well inside the addon poll budget; Promise.allSettled gathers them). */
+const SOURCE_TIMEOUT_MS = 4000;
+
+/** A browser-style UA for the HTML sources (piratelk/zoom.lk/baiscope/subz.lk
+ * WordPress front-ends reject non-browser agents far more often than APIs). */
+const BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
 const TOKEN_RE = /^[0-9a-f]{16}$/;
+/** v5 self-describing download tokens: `v5` + base64url(JSON) — the URL stays
+ * stable before ANY job exists, so a listing is cacheable while the download
+ * lazily starts the exact job it names. Mirrors srilanka-sinhala-subs-addon's
+ * stateless token design (payload is attacker-writable → every fetch is
+ * re-validated against the allowlist; nothing is trusted from the token). */
+const V5_TOKEN_PREFIX = 'v5';
+const V5_TOKEN_RE = /^v5[A-Za-z0-9_-]{8,700}$/;
+
+/** robots.txt-lite: once per isolate per host, `Disallow: /` for `User-agent: *`
+ * keeps the bridge out of any site that asks (the v4.1 piratelk rule, generalized). */
+const robotsCache = new Map();
+async function robotsDisallowsAll(url, fetchImpl) {
+  let u;
+  try { u = new URL(String(url || '')); } catch (e) { return true; }
+  if (u.protocol !== 'https:') return true;
+  if (robotsCache.has(u.hostname)) return robotsCache.get(u.hostname);
+  let disallow = false;
+  try {
+    const f = fetchImpl || fetch;
+    const res = await f(u.origin + '/robots.txt', {
+      headers: { 'User-Agent': BROWSER_UA },
+      redirect: 'manual',
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(SOURCE_TIMEOUT_MS) : undefined,
+    });
+    if (res.ok) {
+      const txt = await res.text();
+      // a `User-agent: *` section whose `Disallow: /` line appears before the next User-agent line
+      let star = false;
+      for (const raw of txt.split(/\r?\n/)) {
+        const line = raw.replace(/#.*$/, '').trim();
+        if (/^user-agent\s*:/i.test(line)) { star = /\*\s*$/i.test(line.split(':')[1] || ''); continue; }
+        if (star && /^disallow\s*:\s*\/\s*$/i.test(line)) { disallow = true; break; }
+      }
+    }
+  } catch (e) { /* unreachable robots.txt is NOT a disallow */ }
+  robotsCache.set(u.hostname, disallow);
+  return disallow;
+}
 
 // ─────────────────────────────────────────────────────────────────────────────
 // shared helpers (exported for tests via `export`)
@@ -302,6 +357,47 @@ function assertSafeUpstreamUrl(raw, opts) {
   return u;
 }
 
+/** v5.1 zero-trust hardening: fetch a SEARCH/PAGE response with EVERY redirect
+ * hop re-validated. A hop must stay on the SAME host (a www. variant is the
+ * same site), carry no credentials, use no odd port, and stay https — http is
+ * tolerated ONLY when the FIRST URL is an explicit loopback lab mirror (the
+ * documented *_BASE override pattern; production bases are always https).
+ * Returns the final Response (body unread — read it through readPageText's
+ * 5 MB cap). Never follows a redirect off-site: a compromised or hijacked
+ * search endpoint can not bounce the worker into an internal host. */
+async function fetchPinnedPage(rawUrl, headers, timeoutMs) {
+  const first = new URL(String(rawUrl));
+  const loopback = first.hostname === 'localhost' || first.hostname === '127.0.0.1' || first.hostname === '[::1]';
+  const hopOk = (u) =>
+    (u.protocol === 'https:' || (loopback && u.protocol === 'http:'))
+    && !u.username && !u.password
+    && (u.hostname === first.hostname || u.hostname === 'www.' + first.hostname || 'www.' + u.hostname === first.hostname)
+    && (!u.port || u.port === '443' || u.port === '80' || loopback);
+  let url = first;
+  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+    if (!hopOk(url)) throw new Error('blocked redirect hop: ' + url.hostname);
+    const res = await fetch(url.toString(), {
+      headers: headers || { 'User-Agent': BROWSER_UA },
+      redirect: 'manual',
+      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs || UPSTREAM_TIMEOUT_MS) : undefined,
+    });
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      if (!loc) throw new Error('redirect without a location');
+      url = new URL(loc, url);
+      continue;
+    }
+    return res;
+  }
+  throw new Error('too many redirects');
+}
+
+/** Read a page/JSON Response body through the hard 5 MB cap → UTF-8 text. */
+async function readPageText(res, maxBytes) {
+  const bytes = await readResponseCapped(res, maxBytes || MAX_UPSTREAM_BYTES);
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
 /** fetch() wrapper: allowlist + per-hop redirect re-validation + timeout + size cap. */
 async function safeFetchBytes(rawUrl, opts) {
   const o = opts || {};
@@ -383,7 +479,71 @@ async function publishSrt(env, text, opts) {
 }
 
 function isValidToken(token) {
-  return TOKEN_RE.test(String(token || ''));
+  const t = String(token || '');
+  return TOKEN_RE.test(t) || V5_TOKEN_RE.test(t);
+}
+
+// ── v5: self-describing token codec (base64url, zero Node APIs) ─────────────
+function b64urlEncode(s) {
+  const bytes = new TextEncoder().encode(s);
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(s) {
+  try {
+    const padded = String(s).replace(/-/g, '+').replace(/_/g, '/');
+    const bin = atob(padded + '='.repeat((4 - (padded.length % 4)) % 4));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  } catch (e) { return null; }
+}
+/** Encode a v5 token: v5<base64url(JSON payload)> — payload fields are clamped. */
+function encodeV5Token(payload) {
+  return V5_TOKEN_PREFIX + b64urlEncode(JSON.stringify(payload));
+}
+/** Decode a v5 token → payload object or null (never throws; fields re-validated
+ * by the caller — the payload is attacker-writable by design, so NOTHING in it
+ * is trusted: URLs go through assertSafeUpstreamUrl before any fetch). */
+function decodeV5Token(token) {
+  const t = String(token || '');
+  if (!V5_TOKEN_RE.test(t) || !t.startsWith(V5_TOKEN_PREFIX)) return null;
+  const raw = b64urlDecode(t.slice(V5_TOKEN_PREFIX.length));
+  if (!raw) return null;
+  let p = null;
+  try { p = JSON.parse(raw); } catch (e) { return null; }
+  return p && typeof p === 'object' ? p : null;
+}
+
+/** Split WEBVTT text (Whisper output) into SRT-shaped cues [{ts, lines}].
+ * `ts` is RE-FORMATTED to SRT (00:00:01,000) — Whisper writes 00:00:01.000. */
+function parseVttCues(text) {
+  const cues = [];
+  const blocks = String(text || '').replace(/^\uFEFF/, '').replace(/\r\n/g, '\n').replace(/\r/g, '\n').split(/\n\n+/);
+  const toSrt = (t) => {
+    const m = /^(?:(\d+):)?(\d{1,2}):(\d{2})[.,](\d{1,3})$/.exec(String(t).trim());
+    if (!m) return null;
+    return (m[1] ? m[1].padStart(2, '0') : '00') + ':' + m[2].padStart(2, '0') + ':' + m[3] + ',' + String(m[4]).padEnd(3, '0');
+  };
+  for (const b of blocks) {
+    const lines = b.split('\n').filter((l) => l.trim() !== '' && !/^WEBVTT/i.test(l));
+    const at = lines.findIndex((l) => l.includes('-->'));
+    if (at < 0) continue;
+    const parts = lines[at].split('-->');
+    const t0 = toSrt(parts[0]);
+    const t1 = toSrt(parts[1] && String(parts[1]).trim().split(/\s+/)[0]);
+    if (!t0 || !t1) continue;
+    cues.push({ ts: t0 + ' --> ' + t1, lines: lines.slice(at + 1) });
+  }
+  return cues;
+}
+
+/** SRT cue block formatter: ms → "00:00:01,000". */
+function msToSrtTs(ms) {
+  const t = Math.max(0, Math.floor(Number(ms) || 0));
+  const h = Math.floor(t / 3600000), m = Math.floor((t % 3600000) / 60000), s = Math.floor((t % 60000) / 1000);
+  return String(h).padStart(2, '0') + ':' + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0') + ',' + String(t % 1000).padStart(3, '0');
 }
 
 async function getSrt(env, token) {
@@ -425,7 +585,7 @@ function osRestBase(env) {
   }
 }
 
-async function openSubsSearch(imdb, season, episode, lang, langs, env) {
+async function openSubsSearch(imdb, season, episode, lang, langs, env, timeoutMs) {
   // SubOs.java:43-49: the server only answers the canonical form directly — imdb digits
   // with 'tt' stripped, zero-padded to 7 (anything else 302s to it, which a manual-redirect
   // fetch would silently turn into an empty result — the v2.1 latent bug this fixes).
@@ -436,13 +596,12 @@ async function openSubsSearch(imdb, season, episode, lang, langs, env) {
   url += '/sublanguageid-' + want.join(',');
   if (season) url += '/season-' + season;
   if (episode && episode > 0) url += '/episode-' + episode;
-  const res = await fetch(url, {
-    headers: { 'User-Agent': OS_UA, 'Accept': 'application/json' },
-    redirect: 'follow',
-    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) : undefined,
-  });
+  // v5.1: every redirect hop re-validated (same-host https only) + capped read
+  const res = await fetchPinnedPage(url, { 'User-Agent': OS_UA, 'Accept': 'application/json' }, timeoutMs || UPSTREAM_TIMEOUT_MS);
+  if (env && typeof env.__diagSink === 'function') { try { env.__diagSink('rest.opensubtitles.org', res.status); } catch (e) { /* diag only */ } }
   if (!res.ok) return [];
-  const arr = await res.json();
+  let arr;
+  try { arr = JSON.parse(await readPageText(res)); } catch (e) { return []; }
   if (!Array.isArray(arr)) return [];
   const out = arr
     .filter((r) => r && r.SubDownloadLink && String(r.SubBad || '0') !== '1'
@@ -487,18 +646,18 @@ function stremioOsBase(env) {
   }
 }
 
-async function stremioOsSearch(type, imdb, season, episode, langs, env) {
+async function stremioOsSearch(type, imdb, season, episode, langs, env, timeoutMs) {
   const want = langs && langs.length ? langs : ['sin', 'eng'];
   const path = (type === 'series'
     ? 'series/' + imdb + ':' + Math.max(1, season || 1) + ':' + Math.max(1, episode || 1)
     : 'movie/' + imdb) + '.json';
-  const res = await fetch(stremioOsBase(env) + '/subtitles/' + path, {
-    headers: { 'User-Agent': SUBDL_UA, 'Accept': 'application/json' },
-    redirect: 'follow',
-    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) : undefined,
-  });
+  // v5.1: pinned same-host redirect validation + capped read
+  const res = await fetchPinnedPage(stremioOsBase(env) + '/subtitles/' + path,
+    { 'User-Agent': SUBDL_UA, 'Accept': 'application/json' }, timeoutMs || UPSTREAM_TIMEOUT_MS);
+  if (env && typeof env.__diagSink === 'function') { try { env.__diagSink('opensubtitles-v3.strem.io', res.status); } catch (e) { /* diag only */ } }
   if (!res.ok) return [];
-  const j = await res.json().catch(() => null);
+  let j = null;
+  try { j = JSON.parse(await readPageText(res)); } catch (e) { j = null; }
   const arr = j && Array.isArray(j.subtitles) ? j.subtitles : [];
   return arr
     .filter((s) => s && s.url && want.indexOf(String(s.lang || '')) >= 0)
@@ -516,23 +675,34 @@ async function stremioOsSearch(type, imdb, season, episode, langs, env) {
     .slice(0, 40);
 }
 
-async function subdlSearch(imdb, season, episode, lang, apiKey) {  if (!apiKey) return []; // needs the user's key — Worker secret SUBDL_API_KEY or X-SubDL-Key
-  const q = new URLSearchParams({ imdb_id: imdb, languages: 'si,en', dl: '1' });
-  if (season) q.set('season', String(season));
-  if (episode && episode > 0) q.set('episode', String(episode));
+/** subdlSearch (SubOs.java:130-153 shape — the API official AnantPlay v2.27.1
+ * calls with the viewer's own key). `langs` is a SubDL code list like ['SI','TA','EN']. */
+async function subdlSearch(imdb, season, episode, lang, apiKey, langs, timeoutMs, sink) {
+  if (!apiKey) return []; // needs the user's key — Worker secret SUBDL_API_KEY or X-SubDL-Key
+  const q = new URLSearchParams({ api_key: apiKey, imdb_id: imdb, languages: (langs && langs.length ? langs : ['SI', 'EN']).join(','), subs_per_page: '30' });
+  if (season) {
+    q.set('type', 'tv');
+    q.set('season_number', String(season));
+    if (episode && episode > 0) q.set('episode_number', String(episode));
+  } else {
+    q.set('type', 'movie');
+  }
   const res = await fetch('https://api.subdl.com/api/v1/subtitles?' + q.toString(), {
-    headers: { 'User-Agent': SUBDL_UA, 'X-SubDL-Key': apiKey },
+    headers: { 'User-Agent': SUBDL_UA },
     redirect: 'manual',
-    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(UPSTREAM_TIMEOUT_MS) : undefined,
+    signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs || UPSTREAM_TIMEOUT_MS) : undefined,
   });
+  if (typeof sink === 'function') { try { sink('api.subdl.com', res.status); } catch (e) { /* diag only */ } }
   if (!res.ok) return [];
-  const j = await res.json().catch(() => null);
+  let j = null;
+  try { j = JSON.parse(await readPageText(res)); } catch (e) { j = null; }
   const arr = j && j.subtitles ? j.subtitles : [];
   return arr.slice(0, 40).map((s) => ({
     provider: 'subdl',
     id: String(s.id || ''),
-    url: s.url ? (/^https?:\/\//.test(s.url) ? s.url : 'https://dl.subdl.com' + s.url) : '', // .zip download — fetched server-side
-    lang: s.language || 'si',
+    // .zip download — fetched server-side
+    url: s.url ? (/^https?:\/\//.test(s.url) ? s.url : 'https://dl.subdl.com' + s.url) : '',
+    lang: s.language ? String(s.language).toLowerCase() : 'si',
     release: s.release_name || s.name || '',
     fileName: s.release_name || s.name || '',
     format: 'srt',
@@ -617,8 +787,9 @@ const SRT_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
 };
 
-function json(obj, status) {
-  return new Response(JSON.stringify(obj), { status: status || 200, headers: JSON_HEADERS });
+function json(obj, status, headers) {
+  const h = { ...JSON_HEADERS, ...(headers || {}) };
+  return new Response(JSON.stringify(obj), { status: status || 200, headers: h });
 }
 
 function b64ToBytes(b64) {
@@ -641,6 +812,8 @@ function limits() {
     maxUpstreamBytes: MAX_UPSTREAM_BYTES,
     tokenLength: TOKEN_LEN,
     ttlSeconds: TTL_SECONDS,
+    sourceTimeoutMs: SOURCE_TIMEOUT_MS,
+    maxTranscribeBytes: 10 * 1024 * 1024,
     allowedHosts: DEFAULT_ALLOWED_HOSTS.slice(),
   };
 }
@@ -648,10 +821,13 @@ function limits() {
 export {
   TOKEN_LEN, TTL_SECONDS, MAX_UPSTREAM_BYTES, MAX_UNCOMPRESSED_BYTES, MAX_PUBLISH_BYTES,
   MAX_B64_CHARS, MAX_REDIRECTS, UPSTREAM_TIMEOUT_MS, CACHE_STORE_ORIGIN, DEFAULT_ALLOWED_HOSTS,
+  SOURCE_TIMEOUT_MS, BROWSER_UA, TOKEN_RE, V5_TOKEN_RE, V5_TOKEN_PREFIX,
   hexOf, sha256Hex, isGzip, isZip, zipEntries, isSubtitleEntry, entryRank, pickBestEntry,
   readStreamCapped, readResponseCapped, gunzipCapped, inflateEntry, unzipBest, toCleanSrt,
   parseSrtCues, reassembleSrt, isPrivateHost, hostAllowed, assertSafeUpstreamUrl, safeFetchBytes,
+  fetchPinnedPage, readPageText,
   hasStorage, cacheStore, publishSrt, isValidToken, getSrt, OS_UA, SUBDL_UA,
   openSubsSearch, stremioOsSearch, osRestBase, subdlSearch, pirateLkSearch, decompressAny, fetchUpstreamSub,
+  robotsDisallowsAll, parseVttCues, msToSrtTs, b64urlEncode, b64urlDecode, encodeV5Token, decodeV5Token,
   JSON_HEADERS, SRT_HEADERS, json, b64ToBytes, limits,
 };
