@@ -532,18 +532,30 @@ jobs:
           for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
             [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
           done
-          adb install -r artifacts/android/AnantPlay-Android-test.apk 2>&1 | tee -a emulator-scenarios.log
-          adb shell pm list packages | grep weblock || {
-            echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
-          BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs > emulator-scenarios.log 2>&1
+          report() {
+            echo "::error title=emulator-step::$1 :: $(grep -aiE 'FAIL|CRASHED|Error|✗|not installed|denied' emulator-scenarios.log 2>/dev/null | head -8 | tr '\n' '|' | cut -c1-1200)"
+          }
+          : > emulator-scenarios.log
+          set -x
+          adb devices -l >> emulator-scenarios.log 2>&1
+
+          # 1. install (surface the installer's own words on failure)
+          if ! adb install -r artifacts/android/AnantPlay-Android-test.apk >> emulator-scenarios.log 2>&1; then
+            report "adb install failed"; tail -30 emulator-scenarios.log; exit 1
+          fi
+          if ! adb shell pm list packages 2>/dev/null | grep -q weblock; then
+            report "the package is not installed after adb install"; exit 1
+          fi
+          echo "installed:"; adb shell pm list packages | grep weblock
+
+          # 2. the scenarios
+          set +e
+          BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs >> emulator-scenarios.log 2>&1
           rc=$?
+          set -e
           cat emulator-scenarios.log
           echo "scenario exit=$rc"
-          if [ "$rc" -ne 0 ]; then
-            detail=$(grep -aE 'FAIL|CRASHED|Error|✗' emulator-scenarios.log | head -10 | tr '\n' '|' | cut -c1-1400)
-            echo "::error title=emulator-scenarios::${detail:-no detail captured}"
-            exit "$rc"
-          fi
+          if [ "$rc" -ne 0 ]; then report "scenarios failed (exit $rc)"; exit "$rc"; fi
 
       - name: Emulator logs
         if: always()
