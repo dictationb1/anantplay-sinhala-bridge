@@ -403,49 +403,66 @@ jobs:
       # attributable, and each failure is re-emitted as an API-readable
       # annotation because raw logs are not always retrievable.
       - name: Create the AVD (use an installed image, else install one)
+        shell: bash
         run: |
-          {
-            echo "=== tool paths"
-            echo "sdkmanager: $(command -v sdkmanager || echo MISSING)"
-            echo "avdmanager: $(command -v avdmanager || echo MISSING)"
-            echo "emulator:   $(command -v emulator   || echo MISSING)"
-            echo "adb:        $(command -v adb        || echo MISSING)"
-            echo "=== system images present BEFORE"
-            find "$ANDROID_HOME/system-images" -maxdepth 3 -mindepth 3 -type d 2>/dev/null || echo "(none)"
-          } | tee avd-setup.log
+          # Everything is written to a log AND summarised as an annotation on any
+          # failure, because raw step logs are not always retrievable here.
+          LOG=avd-setup.log
+          : > "$LOG"
+          report() {
+            echo "::error title=avd-setup::$(tail -12 "$LOG" 2>/dev/null | tr '\n' '|' | cut -c1-1200)"
+          }
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "step failed rc=$rc (line $LINENO)"; report; fi' EXIT
+          set -x
 
-          # Prefer an image the runner ALREADY has (installing one needs a
-          # network round-trip that may be disallowed); accept any recent API.
+          # The SDK tools are not always on PATH: resolve them explicitly.
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BIN=""
+          for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin "$SDKROOT/tools/bin"; do
+            if [ -x "$d/sdkmanager" ] || [ -x "$d/avdmanager" ]; then BIN="$d"; break; fi
+          done
+          export PATH="$BIN:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"
+          {
+            echo "SDKROOT=$SDKROOT"; echo "BIN=$BIN"
+            echo "sdkmanager=$(command -v sdkmanager || echo MISSING)"
+            echo "avdmanager=$(command -v avdmanager || echo MISSING)"
+            echo "emulator=$(command -v emulator || echo MISSING)"
+            echo "adb=$(command -v adb || echo MISSING)"
+            echo "--- images before:"; find "$SDKROOT/system-images" -maxdepth 3 -mindepth 3 -type d 2>/dev/null || true
+          } >> "$LOG" 2>&1
+          cat "$LOG"
+          command -v avdmanager > /dev/null || { echo "avdmanager MISSING under $SDKROOT" >> "$LOG"; exit 1; }
+
           pick=""
           for api in 34 33 35 32 31 30; do
             for tag in google_apis default; do
-              d="$ANDROID_HOME/system-images/android-$api/$tag/x86_64"
-              if [ -d "$d" ] && [ -z "$pick" ]; then pick="system-images;android-$api;$tag;x86_64"; fi
+              if [ -d "$SDKROOT/system-images/android-$api/$tag/x86_64" ] && [ -z "$pick" ]; then
+                pick="system-images;android-$api;$tag;x86_64"
+              fi
             done
           done
           if [ -z "$pick" ]; then
-            echo "no preinstalled x86_64 image found; attempting an install" | tee -a avd-setup.log
-            yes 2>/dev/null | sdkmanager --licenses >> avd-setup.log 2>&1 || true
-            install_log=$(sdkmanager "system-images;android-33;google_apis;x86_64" 2>&1)
-            echo "$install_log" >> avd-setup.log
-            if [ -d "$ANDROID_HOME/system-images/android-33/google_apis/x86_64" ]; then
-              pick="system-images;android-33;google_apis;x86_64"
-            else
-              echo "::error title=avd-image::no usable x86_64 system image (install failed: $(echo "$install_log" | tail -6 | tr '\n' '|' | cut -c1-900))"
-              exit 1
-            fi
+            echo "installing an image (none preinstalled)" >> "$LOG"
+            yes 2>/dev/null | sdkmanager --licenses >> "$LOG" 2>&1 || true
+            sdkmanager "system-images;android-33;google_apis;x86_64" >> "$LOG" 2>&1 || true
+            [ -d "$SDKROOT/system-images/android-33/google_apis/x86_64" ] && pick="system-images;android-33;google_apis;x86_64"
           fi
-          echo "PICKED: $pick" | tee -a avd-setup.log
+          [ -n "$pick" ] || { echo "no usable x86_64 system image" >> "$LOG"; exit 1; }
+          echo "PICKED $pick" >> "$LOG"
 
-          echo no | avdmanager create avd -n ci33 -k "$pick" -d pixel_5 --force >> avd-setup.log 2>&1
-          if ! avdmanager list avd 2>/dev/null | grep -q ci33; then
-            echo "::error title=avd-create::avdmanager could not create ci33 from $pick ($(tail -8 avd-setup.log | tr '\n' '|' | cut -c1-900))"
-            exit 1
-          fi
-          echo "AVD ci33 ready" | tee -a avd-setup.log
+          echo no | avdmanager create avd -n ci33 -k "$pick" -d pixel_5 --force >> "$LOG" 2>&1 || exit 1
+          avdmanager list avd 2>/dev/null | grep -q ci33 || { echo "ci33 not created" >> "$LOG"; exit 1; }
+          echo "AVD ci33 ready" >> "$LOG"
+          tail -6 "$LOG"
 
       - name: Boot the emulator (KVM) and wait for sys.boot_completed
+        shell: bash
         run: |
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
+            [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
+          done
+          echo "adb=$(command -v adb) emulator=$(command -v emulator)"
           echo "gpu: swiftshader_indirect; KVM: $(ls -l /dev/kvm 2>&1)"
           nohup "$ANDROID_HOME/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none \
@@ -466,7 +483,12 @@ jobs:
           adb shell settings put global transition_animation_scale 0 || true
 
       - name: Install the patched APK and run the bridge scenarios
+        shell: bash
         run: |
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
+            [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
+          done
           adb install -r artifacts/android/AnantPlay-Android-test.apk 2>&1 | tee -a emulator-scenarios.log
           adb shell pm list packages | grep weblock || {
             echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
@@ -482,7 +504,10 @@ jobs:
 
       - name: Emulator logs
         if: always()
+        shell: bash
         run: |
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"
           adb -s emulator-5554 logcat -d > logcat-full.txt 2>/dev/null || adb logcat -d > logcat-full.txt 2>/dev/null || true
           adb -s emulator-5554 exec-out screencap -p > final-screen.png 2>/dev/null || true
           ls -la
