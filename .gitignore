@@ -29,3 +29,8 @@ __pycache__/
 
 # v5.1: the generated [ai]-stripped lab boot config (lab/lab-config.mjs)
 wrangler.lab.toml
+
+# v5.2.1: sandbox browser-pass outputs and the NSS compatibility libs the
+# sandboxed Chromium needs (they are environment, not product artifacts)
+artifacts/
+.chromium-libs/

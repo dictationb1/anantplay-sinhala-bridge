@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 CI = ROOT / ".github" / "workflows" / "ci.yml"
+ARENA = ROOT / ".github" / "workflows" / "arena-verify.yml"
 
 
 class TestCiWorkflow(unittest.TestCase):
@@ -101,3 +102,66 @@ class TestCiWorkflow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestArenaVerifyWorkflow(unittest.TestCase):
+    """The extra verification workflow is itself under test: it must stay
+    loadable, secret-free, minimal-permission and complete (build + browser +
+    emulator), otherwise the emulator/APK proof silently disappears."""
+
+    def test_10_yaml_loads_with_all_four_jobs(self):
+        import yaml
+        doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
+        self.assertIsInstance(doc, dict)
+        for job in ("bridge-tests", "browser", "android-build", "android-emulator"):
+            self.assertIn(job, doc["jobs"], job)
+
+    def test_11_every_job_has_a_timeout(self):
+        import yaml
+        doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
+        for name, job in doc["jobs"].items():
+            self.assertIn("timeout-minutes", job, name)
+
+    def test_12_minimal_permissions_and_zero_secrets(self):
+        import yaml
+        doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
+        self.assertEqual(doc.get("permissions"), {"contents": "read"})
+        text = ARENA.read_text(encoding="utf-8")
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("cloudflare", text.lower())
+
+    def test_13_pinned_actions_and_three_triggers(self):
+        import yaml
+        text = ARENA.read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        # every `uses:` must carry an explicit version (no @main/@latest)
+        for m in re.finditer(r"uses:\s*(\S+)", text):
+            ref = m.group(1)
+            self.assertRegex(ref, r"@v\d+", ref)
+            self.assertNotIn("@main", ref)
+        on = doc.get(True) or doc.get("on")
+        for trigger in ("push", "pull_request", "workflow_dispatch"):
+            self.assertIn(trigger, on, trigger)
+
+    def test_14_emulator_job_installs_the_patched_apk(self):
+        text = ARENA.read_text(encoding="utf-8")
+        # the emulator job must consume the build job's artifact and install it
+        self.assertIn("needs: android-build", text)
+        self.assertIn("adb install -r artifacts/android/AnantPlay-Android-test.apk", text)
+        self.assertIn("tests/emulator/arena_emulator_scenarios.mjs", text)
+
+    def test_15_build_job_applies_all_six_patches(self):
+        text = ARENA.read_text(encoding="utf-8")
+        self.assertIn('for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch', text)
+        # both an unpatched and a patched build must happen (the pair is the proof)
+        self.assertIn("Build UNPATCHED APK", text)
+        self.assertIn("Build PATCHED APK", text)
+
+    def test_16_generated_artifact_gate_present_and_no_key_literals(self):
+        text = ARENA.read_text(encoding="utf-8")
+        self.assertIsNone(re.search(r"AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}", text))
+        # the workflow must actively BLOCK generated artifacts (the FIXED_REPO
+        # upload shipped a .pyc; this gate makes that impossible to repeat)
+        self.assertIn("__pycache__", text)
+        self.assertIn(".pyc$", text)
+        self.assertIn("generated-artifact", text)

@@ -1,0 +1,373 @@
+name: arena-verify
+
+# Permanent gate for the AnantPlay Sinhala/Tamil Subtitle Bridge. Four
+# independent jobs — bridge tests, a real-browser dashboard pass, an Android
+# build (unpatched + patched with pr-patch/01-06) and a KVM emulator scenario
+# run — because a green unit test proves only what its assertions check.
+#
+# No secrets are used anywhere. Actions-hosted runners only.
+on:
+  push:
+    branches:
+      - 'arena/**'
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arena-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # wrangler must never phone home with telemetry from CI
+  WRANGLER_SEND_METRICS: 'false'
+  # The reference app HEAD this branch was verified against. Recorded so the
+  # build job proves it patched the SAME upstream commit the patches target.
+  ANANTPLAY_HEAD: '59db90f'
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # 1. Node + Python suites, syntax, wrangler dry-run, secret scan
+  # ───────────────────────────────────────────────────────────────────────────
+  bridge-tests:
+    name: bridge tests (node + python + dry-run + secret scan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Syntax gates
+        run: npm run syntax
+
+      - name: Node suite (node tests/run-all.js)
+        run: node tests/run-all.js
+
+      - name: Python suite (real-HTTP local server + CI-workflow validation)
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s tests -p '*_test.py' -v
+
+      - name: Secret scan (no AIza…/gsk_… literals, no key assignments)
+        run: |
+          set -e
+          if grep -rInE 'AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}' \
+               --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.wrangler . ; then
+            echo "::error title=secret-leak::a raw provider key literal is tracked"
+            exit 1
+          fi
+          if grep -nE '^[^#]*_KEY(_HEAD|_TAIL)?[[:space:]]*=[[:space:]]*"[^"]{8,}"' wrangler.toml ; then
+            echo "::error title=secret-leak::an uncommented *_KEY literal is tracked in wrangler.toml"
+            exit 1
+          fi
+          echo "OK — no key literals, no wrangler key assignments"
+
+      - name: Only tests/fixtures/pack.zip is tracked
+        run: |
+          extra=$(git ls-files '*.zip' | grep -v '^tests/fixtures/' || true)
+          if [ -n "$extra" ]; then
+            echo "::error title=archive-left::unexpected tracked archives: $extra"
+            exit 1
+          fi
+          test -f tests/fixtures/pack.zip
+          echo "OK — only the synthetic fixture archive is tracked"
+
+      - name: No generated artifacts tracked
+        run: |
+          bad=$(git ls-files | grep -E '__pycache__|\.pyc$|(^|/)subs/|\.wrangler/' || true)
+          if [ -n "$bad" ]; then
+            echo "::error title=generated-artifact::generated files are tracked: $bad"
+            exit 1
+          fi
+          echo "OK — no __pycache__/.pyc/subs/.wrangler tracked"
+
+      - name: Wrangler deploy dry-run (never a real deploy)
+        run: |
+          set +e
+          { ./node_modules/.bin/wrangler --version; ./node_modules/.bin/wrangler deploy --dry-run; } 2>&1 | tee wrangler-dry-run.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=wrangler-dry-run-failed::$(tail -c 2500 wrangler-dry-run.log | tr '\n' '|')"
+            exit "$rc"
+          fi
+
+      # The labs boot the REAL workerd locally and point every provider at a
+      # loopback mock. They are offline-safe, so they are a hard gate here.
+      - name: Lab — v4 zero-429
+        run: node lab/verify_worker_v4_e2e.mjs
+
+      - name: Lab — v4.1 multi-language + translate-pa
+        run: node lab/verify_worker_v41_e2e.mjs
+
+      - name: Lab — v5 one-URL contract
+        run: node lab/verify_worker_v5_e2e.mjs
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-tests-logs
+          path: wrangler-dry-run.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2. Real browser against the real Worker (desktop + mobile viewports)
+  # ───────────────────────────────────────────────────────────────────────────
+  browser:
+    name: browser (chromium · desktop + mobile · HTTP contract)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: bridge-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.49.1
+          npx playwright install --with-deps chromium
+
+      # Boot the REAL worker (workerd, local mode, simulated KV) and serve the
+      # dashboard from it, exactly like production — no static file server.
+      - name: Start worker
+        run: |
+          # The browser pass probes /api/troubleshoot on both viewports plus the
+          # HTTP contract; the production default (12/hour) is deliberately low
+          # for a real household, so the CI run raises ONLY the rate buckets.
+          nohup ./node_modules/.bin/wrangler dev --port 8787 --ip 0.0.0.0 --local \
+            --var RATE_TROUBLESHOOT_PER_HOUR:500 --var RATE_PROBE_PER_HOUR:500 \
+            --var RATE_SEARCH_PER_HOUR:500 --var RATE_JOBSTART_PER_HOUR:500 \
+            --var RATE_HUMANTOKEN_PER_HOUR:500 --var RATE_PUBLISH_PER_HOUR:500 \
+            > wrangler-dev.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8787/health > /dev/null 2>&1; then
+              echo "worker up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error title=worker-boot::wrangler dev never answered /health"
+          tail -50 wrangler-dev.log
+          exit 1
+
+      - name: Browser pass (clicks, tabs, troubleshoot, console errors)
+        env:
+          BASE: http://127.0.0.1:8787
+          # ubuntu-latest ships Noto Sans Sinhala/Tamil, so glyph coverage is a
+          # hard gate here (it is only reported, not asserted, on hosts without).
+          FONT_REQUIRED: '1'
+        run: node tests/browser/arena_browser_pass.mjs
+
+      - name: HTTP contract checks
+        env:
+          BASE: http://127.0.0.1:8787
+        run: node tests/browser/http_contract.mjs
+
+      - name: Upload screenshots + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-artifacts
+          path: |
+            artifacts/screenshots/
+            wrangler-dev.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 3. Android build: unpatched, then pr-patch/01-06 stacked
+  # ───────────────────────────────────────────────────────────────────────────
+  android-build:
+    name: android build (unpatched + patched)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: bridge-tests
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      JAVA_HOME: /usr/lib/jvm/temurin-17-jdk-amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions (recorded as evidence)
+        run: |
+          (
+            echo "java: $(java -version 2>&1 | head -1)"
+            echo "ANDROID_HOME: $ANDROID_HOME"
+            ls "$ANDROID_HOME/build-tools" | sort -V | tail -1
+            ls "$ANDROID_HOME/platforms" | sort -V | tail -3
+          ) | tee toolchain.txt
+
+      - name: Clone AnantPlay/android at the recorded HEAD
+        run: |
+          git clone --quiet https://github.com/AnantPlay/android.git "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          git checkout --quiet "$ANANTPLAY_HEAD"
+          echo "cloned HEAD: $(git rev-parse HEAD)" | tee -a "$GITHUB_WORKSPACE/toolchain.txt"
+
+      # The ad blocklist is not in their repo. Pin an empty file: it removes a
+      # network dependency from the gate and changes nothing that pr-patch owns.
+      - name: Seed non-repo assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/app/assets"
+          : > "$RUNNER_TEMP/app/assets/blocklist.txt"
+
+      - name: Build UNPATCHED APK (baseline — must succeed)
+        env:
+          TEST_EXPORT: '1'
+          VERSION_NAME: '2.28.0-unpatched'
+        run: |
+          cd "$RUNNER_TEMP/app"
+          # warp/build.sh needs Go + NDK; the helper is optional (Warp.start()
+          # catches the missing library), so an empty jni/ keeps the build plain.
+          mkdir -p jni/arm64-v8a jni/armeabi-v7a
+          sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-unpatched.log"
+          ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-unpatched.log"
+
+      - name: Apply pr-patch/01-06 stacked
+        run: |
+          cd "$RUNNER_TEMP/app"
+          for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch; do
+            echo "=== $(basename "$p") ==="
+            git apply --check "$p"
+            git apply "$p"
+            echo "applied $(basename "$p")"
+          done | tee "$GITHUB_WORKSPACE/patch-apply.log"
+          git status --short | tee -a "$GITHUB_WORKSPACE/patch-apply.log"
+
+      - name: Build PATCHED APK (must succeed)
+        env:
+          TEST_EXPORT: '1'
+          VERSION_NAME: '2.28.0-patched'
+        run: |
+          cd "$RUNNER_TEMP/app"
+          sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-patched.log"
+          ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+
+      - name: Verify both APKs
+        run: |
+          set -e
+          cd "$RUNNER_TEMP/app"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          for f in AnantPlay-Android-test.apk AnantPlay-TV-test.apk; do
+            test -s "$f" || { echo "::error title=apk-missing::$f was not produced"; exit 1; }
+            "$BT/aapt2" dump badging "$f" | head -3 | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+          done
+          # The patched classes must actually contain the new year-aware call.
+          unzip -p AnantPlay-Android-test.apk classes.dex > "$RUNNER_TEMP/c.dex"
+          strings "$RUNNER_TEMP/c.dex" | grep -c 'imdbFor' | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+
+      - name: Upload APKs + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-artifacts
+          path: |
+            toolchain.txt
+            build-unpatched.log
+            build-patched.log
+            patch-apply.log
+            ${{ runner.temp }}/app/*.apk
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 4. Emulator: install the PATCHED APK, drive it against a local bridge
+  # ───────────────────────────────────────────────────────────────────────────
+  android-emulator:
+    name: android emulator (KVM · patched APK · bridge scenarios)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    needs: android-build
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      JAVA_HOME: /usr/lib/jvm/temurin-17-jdk-amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Download the patched APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-build-artifacts
+          path: artifacts/android
+
+      - name: Start the bridge (local server) reachable from the emulator
+        run: |
+          nohup python3 local-server/server.py --host 0.0.0.0 --port 8765 > bridge.log 2>&1 &
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8765/health > /dev/null 2>&1; then
+              echo "bridge up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error title=bridge-boot::local server never answered /health"
+          tail -40 bridge.log
+          exit 1
+
+      - name: Boot emulator + install patched APK
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_5
+          disable-animations: true
+          emulator-options: >-
+            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
+            -camera-back none -camera-front none
+          script: |
+            set -e
+            adb wait-for-device
+            adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
+            adb install -r artifacts/android/AnantPlay-Android-test.apk
+            adb shell pm list packages | grep weblock
+            adb shell settings put global window_animation_scale 0 || true
+            BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs
+
+      - name: Upload emulator artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-artifacts
+          path: |
+            artifacts/emulator/
+            bridge.log
+          if-no-files-found: warn
+          retention-days: 14
