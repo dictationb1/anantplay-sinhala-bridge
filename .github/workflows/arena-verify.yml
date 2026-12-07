@@ -369,8 +369,11 @@ jobs:
             ls -la apk/
             echo "=== sha256"
             sha256sum apk/*.apk 2>/dev/null || true
-            echo "=== badging (version name is how the emulator proves PATCHED)"
-            for f in apk/*.apk; do echo "--- $f"; "$BT/aapt2" dump badging "$f" 2>/dev/null | head -2; done
+            echo "=== badging per file (version code is what proves PATCHED)"
+            for f in apk/*.apk; do
+              echo "--- FILE:$f"
+              "$BT/aapt2" dump badging "$f" 2>/dev/null | head -1
+            done
           } | tee apk-manifest.txt
           # HARD GATE: the published test APK must be the patched build
           # HARD GATE: the published test APK must come from the patched build
