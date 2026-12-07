@@ -464,10 +464,13 @@ jobs:
             [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
           done
           fail() {
-            echo "::error title=boot::$1"
             echo "--- adb devices"; adb devices -l || true
-            echo "--- emulator processes"; ps aux | grep -c '[e]mulator' || true
-            echo "--- emulator.log (tail)"; tail -40 emulator.log 2>/dev/null || echo "(no emulator.log)"
+            echo "--- emulator processes"; ps aux | grep '[q]emu-system' | head -3 || true
+            echo "--- emulator.log (tail)"; tail -60 emulator.log 2>/dev/null || echo "(no emulator.log)"
+            # The emulator's OWN error must travel in the annotation: the raw
+            # step log is not always retrievable from a restricted client.
+            detail=$(grep -aiE 'error|cannot|fail|denied|kvm|hax|permission|not found|missing' emulator.log 2>/dev/null | head -6 | tr '\n' '|' | cut -c1-1200)
+            echo "::error title=boot::$1 :: ${detail:-no emulator error lines captured}"
             exit 1
           }
           echo "adb=$(command -v adb) emulator=$(command -v emulator)"
