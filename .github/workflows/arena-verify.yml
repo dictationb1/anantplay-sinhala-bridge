@@ -402,25 +402,47 @@ jobs:
       # exit code 2 with no output). Driving the SDK directly keeps every step
       # attributable, and each failure is re-emitted as an API-readable
       # annotation because raw logs are not always retrievable.
-      - name: Create the AVD (system image pinned)
+      - name: Create the AVD (use an installed image, else install one)
         run: |
-          set -o pipefail 2>/dev/null || true
           {
+            echo "=== tool paths"
             echo "sdkmanager: $(command -v sdkmanager || echo MISSING)"
             echo "avdmanager: $(command -v avdmanager || echo MISSING)"
             echo "emulator:   $(command -v emulator   || echo MISSING)"
             echo "adb:        $(command -v adb        || echo MISSING)"
-            ls "$ANDROID_HOME/system-images" 2>/dev/null || echo "(no system-images yet)"
+            echo "=== system images present BEFORE"
+            find "$ANDROID_HOME/system-images" -maxdepth 3 -mindepth 3 -type d 2>/dev/null || echo "(none)"
           } | tee avd-setup.log
-          IMG="system-images;android-33;google_apis;x86_64"
-          if [ ! -d "$ANDROID_HOME/system-images/android-33/google_apis/x86_64" ]; then
-            yes | sdkmanager --licenses > /dev/null 2>&1 || true
-            sdkmanager "$IMG" >> avd-setup.log 2>&1 || {
-              echo "::error title=avd-image::sdkmanager could not install $IMG"; tail -20 avd-setup.log; exit 1; }
+
+          # Prefer an image the runner ALREADY has (installing one needs a
+          # network round-trip that may be disallowed); accept any recent API.
+          pick=""
+          for api in 34 33 35 32 31 30; do
+            for tag in google_apis default; do
+              d="$ANDROID_HOME/system-images/android-$api/$tag/x86_64"
+              if [ -d "$d" ] && [ -z "$pick" ]; then pick="system-images;android-$api;$tag;x86_64"; fi
+            done
+          done
+          if [ -z "$pick" ]; then
+            echo "no preinstalled x86_64 image found; attempting an install" | tee -a avd-setup.log
+            yes 2>/dev/null | sdkmanager --licenses >> avd-setup.log 2>&1 || true
+            install_log=$(sdkmanager "system-images;android-33;google_apis;x86_64" 2>&1)
+            echo "$install_log" >> avd-setup.log
+            if [ -d "$ANDROID_HOME/system-images/android-33/google_apis/x86_64" ]; then
+              pick="system-images;android-33;google_apis;x86_64"
+            else
+              echo "::error title=avd-image::no usable x86_64 system image (install failed: $(echo "$install_log" | tail -6 | tr '\n' '|' | cut -c1-900))"
+              exit 1
+            fi
           fi
-          echo no | avdmanager create avd -n ci33 -k "$IMG" -d pixel_5 --force >> avd-setup.log 2>&1 || {
-            echo "::error title=avd-create::avdmanager could not create the AVD"; tail -20 avd-setup.log; exit 1; }
-          cat avd-setup.log
+          echo "PICKED: $pick" | tee -a avd-setup.log
+
+          echo no | avdmanager create avd -n ci33 -k "$pick" -d pixel_5 --force >> avd-setup.log 2>&1
+          if ! avdmanager list avd 2>/dev/null | grep -q ci33; then
+            echo "::error title=avd-create::avdmanager could not create ci33 from $pick ($(tail -8 avd-setup.log | tr '\n' '|' | cut -c1-900))"
+            exit 1
+          fi
+          echo "AVD ci33 ready" | tee -a avd-setup.log
 
       - name: Boot the emulator (KVM) and wait for sys.boot_completed
         run: |
