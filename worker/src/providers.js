@@ -75,7 +75,12 @@ function parseNumberedMulti(text) {
     const m = /^\s*(\d+)\s*\|\s?([\s\S]*)$/.exec(line);
     if (m) {
       const n = Number(m[1]);
-      if (!map.has(n)) { map.set(n, m[2].trim()); lastN = n; continue; }
+      // v5.2.1 (Muse D): a marker line whose number was ALREADY answered is an
+      // answer-shift protocol violation — never append it as a "continuation"
+      // (the old code glued duplicate markers and trailing explanations onto
+      // the previous cue). Fail the provider so the chain fails over.
+      if (map.has(n)) throw new ProviderError('protocol', 502, 'duplicate numbering in answer (item ' + n + ' twice) — answer shift');
+      map.set(n, m[2].trim()); lastN = n; continue;
     }
     if (lastN >= 0 && line.trim()) map.set(lastN, map.get(lastN) + '\n' + line.trim());
   }
@@ -211,7 +216,13 @@ async function paTranslateCues(env, cfg, items, fetchImpl) {
     if (!j || !Array.isArray(j[0]) || j[0].length !== slice.length) {
       throw new ProviderError('pa', 502, 'bad pa answer shape');
     }
-    for (let k = 0; k < slice.length; k++) slice[k].out = unescapeFromPa(String(j[0][k]));
+    for (let k = 0; k < slice.length; k++) {
+      const v = unescapeFromPa(String(j[0][k]));
+      // v5.2.1: an empty element is a provider failure — the OLD code fell back
+      // to the ENGLISH source line and leaked it into the translation (Muse D)
+      if (!String(v).replace(/\s/g, '')) throw new ProviderError('pa', 502, 'empty answer element for line ' + k);
+      slice[k].out = v;
+    }
   }
   // Rebuild: zip everything back per-cue, passthrough lines verbatim
   const byCue = new Map();
@@ -307,7 +318,12 @@ async function gtxTranslateCues(env, cfg, items) {
     if (!Array.isArray(j) || j.length !== slice.length || j.some((t) => t === null || t === undefined)) {
       throw new ProviderError('google_gtx', 502, 'bad gtx answer shape (' + (Array.isArray(j) ? j.length + ' answers for ' + slice.length + ' lines' : 'non-JSON' + (/<html/i.test(raw) ? ' (captcha page)' : '')) + ')');
     }
-    for (let k = 0; k < slice.length; k++) slice[k].out = String(j[k]); // verbatim — ZWJ and tags untouched
+    for (let k = 0; k < slice.length; k++) {
+      const v = String(j[k]);
+      // v5.2.1: an empty element is a provider failure (never a silent drop)
+      if (!v.replace(/\s/g, '')) throw new ProviderError('google_gtx', 502, 'empty answer element for line ' + k);
+      slice[k].out = v; // verbatim — ZWJ and tags untouched
+    }
   }
   const byCue = new Map();
   for (const slot of slots) {
@@ -402,7 +418,8 @@ async function azureTranslateCues(env, cfg, items) {
     }
     for (let k = 0; k < chunk.length; k++) {
       const t = arr[k] && arr[k].translations && arr[k].translations[0] && arr[k].translations[0].text;
-      if (typeof t !== 'string') throw new ProviderError('azure', 502, 'missing azure translation for item ' + chunk[k].i);
+      // v5.2.1: an EMPTY answer is a provider failure, never a silent success
+      if (typeof t !== 'string' || !t.replace(/\s/g, '')) throw new ProviderError('azure', 502, 'missing/empty azure translation for item ' + chunk[k].i);
       // v5: the numbered protocol rides INSIDE each Text element — unwrap the
       // 'n|' prefix (the v4.1 delivery leaked it into every translated cue;
       // position-aligned fallback when the model drops the prefix)
@@ -412,11 +429,19 @@ async function azureTranslateCues(env, cfg, items) {
   return out;
 }
 
-/** v5: strip a leading 'n|' from an MT answer element; null when absent. */
+/**
+ * v5.2.1: strip a leading 'n|' from an MT answer element.
+ *  · TWO-argument form (provider context): the marker MUST carry this item's
+ *    number. A RE-numbered marker ("7|…" for item 2) is a protocol violation —
+ *    it throws ProviderError so the failover chain runs (the v5.2 code silently
+ *    unwrapped by position and let shifting answers through — Muse Blocker D).
+ *  · ONE-argument form (defensive/validator context): lenient unwrap.
+ */
 function unwrapNumbered(t, expectedN) {
   const m = /^\s*(\d+)\s*\|\s?([\s\S]*)$/.exec(String(t));
+  if (m && expectedN === undefined) return m[2];
   if (m && Number(m[1]) === Number(expectedN)) return m[2];
-  if (m) return m[2];   // a renumbered prefix: still unwrap (position keeps alignment)
+  if (m) throw new ProviderError('protocol', 502, 'renumbered marker: item ' + expectedN + ' answered with "' + m[1] + '|' + '"');
   return String(t);     // no prefix: the answer IS the cue text
 }
 
@@ -498,7 +523,8 @@ async function googleV3TranslateCues(env, cfg, items) {
     }
     for (let k = 0; k < chunk.length; k++) {
       const t = ts[k] && ts[k].translatedText;
-      if (typeof t !== 'string') throw new ProviderError('google_v3', 502, 'missing google translation');
+      // v5.2.1: an EMPTY answer is a provider failure, never a silent success
+      if (typeof t !== 'string' || !t.replace(/\s/g, '')) throw new ProviderError('google_v3', 502, 'missing/empty google translation');
       out[items.indexOf(chunk[k])] = unwrapNumbered(t, chunk[k].i);
     }
   }
@@ -546,15 +572,17 @@ function buildTranslatePrompt(count, targetLang, sourceLang) {
     : 'Translate ' + (srcInfo ? srcInfo.english : src.toUpperCase()) + ' subtitles into natural, fluent, ' + langName + '. (The source is ' + (srcInfo ? srcInfo.english : src.toUpperCase()) + ', not English.)';
   return 'You are a professional movie subtitle translator. ' + sourceLine + '\n'
     + 'STRICT output rules:\n'
-    + '- Output EXACTLY one line per input line, in the format: <number>|<' + l.english + ' translation>\n'
-    + '- Keep the <number> unchanged. Never merge, split, reorder or skip lines.\n'
+    + '- Input lines look like <number>|<text>. Output EXACTLY one answer per input number, in the format: <number>|<' + l.english + ' translation>\n'
+    + '- A cue may span MULTIPLE lines (a "- A\n- B" two-speaker cue). Translate EVERY line of the cue, keep the same line order and the same line count, and keep them under the SAME number — continuation lines follow directly after the numbered first line.\n'
+    + '- Keep the <number> unchanged. Never merge, split, reorder or skip cues.\n'
     + '- Translate meaning and tone, not word-for-word. Use everyday ' + spokenName + '.\n'
     + '- Keep proper names (people, places, brands) in their common ' + l.english + ' transliteration when one exists, otherwise keep them in Latin script.\n'
     + '- If a line starts with "- " (a speaker dash), keep the dash: "- <translation>".\n'
     + '- Lines that are only music notes (#), punctuation or sound cues may be kept as-is.\n'
     + '- Never add quotes, explanations, notes or English duplicates.\n'
     + '- Never answer in English; every translated line must be ' + l.english + (isSi ? ' script.' : '.') + '\n'
-    + '\nNow translate these ' + count + ' numbered subtitle lines:\n';
+    + '- Never leave an answer empty; if you cannot translate a cue, output its number followed by a best-effort ' + l.english + ' rendering.\n'
+    + '\nNow translate these ' + count + ' numbered subtitle cues:\n';
 }
 
 async function geminiTranslateCues(env, cfg, items) {
@@ -593,7 +621,11 @@ async function geminiTranslateCues(env, cfg, items) {
       lastErr = new ProviderError('gemini', 502, 'empty answer (finishReason ' + (cand && cand.finishReason) + ')');
       continue;
     }
-    const map = isPolish ? parseNumberedMulti(text) : parseNumbered(text);
+    // v5.2: the BASE translation uses the multi-line-aware parser — a cue's
+    // continuation lines ("- A\n- B" two-speaker cues) must survive the round
+    // trip. A cue number that is MISSING entirely is still a hard error (the
+    // truncation/renumbering detector below fires on map.size / missing).
+    const map = parseNumberedMulti(text);
     const missing = [];
     for (const it of items) {
       const v = map.get(it.i);
@@ -665,11 +697,20 @@ async function workersAiTranslateCues(env, cfg, items) {
       throw new ProviderError('workers_ai', 502, String(e && e.message ? e.message : e));
     }
     if (!answer) throw new ProviderError('workers_ai', 502, 'empty answer');
-    const map = parseNumbered(answer);
+    // v5.2: multi-line-aware parse (two-speaker cues survive) + a MISSING cue
+    // is a hard ProviderError — the v5.1 code silently kept the ENGLISH source
+    // line, shipping English inside the Sinhala file. Failover/retry or an
+    // honest job error beats a corrupted file every time.
+    const map = parseNumberedMulti(answer);
+    const missing = [];
     for (let k = 0; k < chunk.length; k++) {
       const v = map.get(chunk[k].i);
-      out[s + k] = v === undefined ? chunk[k].text : v; // untranslated line keeps English (never a dropped cue)
+      if (v === undefined || v === '') missing.push(chunk[k].i);
     }
+    if (missing.length) {
+      throw new ProviderError('workers_ai', 502, 'missing lines: ' + missing.slice(0, 8).join(','));
+    }
+    for (let k = 0; k < chunk.length; k++) out[s + k] = map.get(chunk[k].i);
   }
   return out;
 }

@@ -17,7 +17,7 @@ Windows සහ Mac සියල්ලටම එකම URL එක.
 ```bash
 cd anantplay-si-subs-bridge
 npm ci                 # pinned wrangler එක install වේ (dev පමණි)
-npx wrangler login     # එක් වරක්
+npx wrangler login   # headless/CI: export CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID instead (no browser)
 
 # KV (දැන්ම කරන්න — ස්ථිර උපසිරැසි කෑෂ් + රැකෙන රැකියා store), සදාකාලිකව නොමිලේ:
 npx wrangler kv namespace create SUBS_KV   # id එකක් print වේ → wrangler.toml එකට paste කරන්න

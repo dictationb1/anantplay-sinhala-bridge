@@ -1,0 +1,27 @@
+From: AnantPlay Sinhala Bridge <bridge@anantplay-si-subs>
+Subject: [PATCH 04/6] year-scoped-remembered-picks
+
+The remembered subtitle pick ("subPicks") is keyed by a year-stripped title
+(History.same strips a bracketed year), so a pick made for "Dune (2021)"
+replays for "Dune (1984)". The year from the page title now rides along in
+the "t:" key.
+---
+diff --git a/src/me/champdev/weblock/PlayerActivity.java b/src/me/champdev/weblock/PlayerActivity.java
+index 630cc23..d6575ae 100644
+--- a/src/me/champdev/weblock/PlayerActivity.java
++++ b/src/me/champdev/weblock/PlayerActivity.java
+@@ -2455,8 +2455,13 @@ public class PlayerActivity extends Activity {
+         String imdb = in.getStringExtra("imdb");
+         boolean hasImdb = imdb != null && !imdb.isEmpty() && !imdb.equals("null");
+         if (hasImdb) keys.add(imdb + tail);
++        // The page title's year rides along in the title key: a pick remembered
++        // for "Dune (2021)" must never replay for "Dune (1984)" — same stripped
++        // title, different movie (History.same strips the year).
++        java.util.regex.Matcher ym = java.util.regex.Pattern.compile("[(\\[]((?:19|20)\\d{2})[)\\]]").matcher(raw);
++        String yearKey = ym.find() ? ":" + ym.group(1) : "";
+         String title = History.same(History.titleOf(raw, site));
+-        if (!title.isEmpty()) keys.add("t:" + title + tail);
++        if (!title.isEmpty()) keys.add("t:" + title + yearKey + tail);
+         if (older && !hasImdb) keys.add(History.cleanTitle(raw, site).toLowerCase(Locale.ROOT) + tail);   // how earlier versions filed a title without an IMDb id
+         return keys;
+     }

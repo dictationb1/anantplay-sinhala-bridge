@@ -18,10 +18,13 @@ for (const f of files) {
     passTotal += Number(m[1]);
     failTotal += Number(m[2]);
     console.log(`${f}: ${m[1]} PASS / ${m[2]} FAIL ${Number(m[2]) === 0 ? '✅' : '❌'}`);
+    // A bare count is useless on CI: surface the failing assertions themselves.
+    if (Number(m[2]) > 0) console.log(out.split('\n').filter((l) => l.includes('✗')).slice(0, 12).join('\n'));
   } else {
     failTotal += 1;
     console.log(`${f}: NO-SUMMARY (exit ${r.status}) ❌`);
-    console.log(out.split('\n').slice(-8).join('\n'));
+    // A crash before the summary line is the interesting case: show the stack.
+    console.log(out.split('\n').slice(-25).join('\n'));
   }
 }
 

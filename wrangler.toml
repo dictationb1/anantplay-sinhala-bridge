@@ -91,6 +91,16 @@ id = "bced026adaee4ddaa641a033a2ddb552"
 [ai]
 binding = "AI"
 
+# ── PREVIEW-ONLY BINDINGS (Cloudflare Workers Builds preview deploys) ─────────
+# Used only by `wrangler preview` / non-production builds. The SUBS_KV id below
+# is a SEPARATE preview namespace — never the production one (bced…).
+[[previews.kv_namespaces]]
+binding = "SUBS_KV"
+id = "2605e670aa234a1f8c30738b18dde86e"
+
+[previews.ai]
+binding = "AI"
+
 # Optional: extra subtitle hosts /api/fetch-sub may download from (the built-in allowlist is
 # opensubtitles.org, opensubtitles.com, strem.io, subdl.com, subdl.org, piratelk.com,
 # zoom.lk, baiscope.lk, subz.lk, thesubtitledb.org, subsource.net).

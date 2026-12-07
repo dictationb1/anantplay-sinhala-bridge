@@ -133,14 +133,14 @@ test('redactEnvSecrets: literal env values redacted; short lab placeholders unto
 
 // ── §3 GET /api/diag — the structured health body ───────────────────────────
 
-test('/api/diag: version 5.1.0 + runtime booleans + 9 adapters with the public ids', async () => {
+test('/api/diag: version 5.2.1 + runtime booleans + 9 adapters with the public ids', async () => {
   resetRing();
   const res = await handleRequest(new Request(ORIGIN + '/api/diag'), { SUBS_KV: kvMock() });
   assert.equal(res.status, 200);
   assert.equal(res.headers.get('cache-control'), 'no-store');
   const j = await res.json();
   assert.equal(j.ok, true);
-  assert.equal(j.version, '5.1.0');
+  assert.equal(j.version, '5.2.1');
   assert.equal(j.runtime.kvBound, true);
   assert.equal(j.runtime.aiBound, false);
   assert.equal(j.runtime.storage, 'kv');
@@ -214,7 +214,11 @@ test('/api/diag?probe=tt0133093: per-source HTTP codes + latencies + the 35 s bu
   assert.equal(j.probe.anantPlayBudget.retryBudgetSec, 35);
   assert.equal(j.probe.anantPlayBudget.satisfied, true);
   assert.ok(j.probe.elapsedMs <= 35000);
-  assert.equal(kv.puts, 0, 'the probe is DRY: zero KV writes, zero jobs, zero publishes');
+  // v5.2: the probe's only KV write is its own rate-guard counter (guard:probe:…);
+  // everything else stays DRY — no jobs, no publishes, no artifacts.
+  const putKeys = [...kv._map.keys()];
+  assert.ok(putKeys.every((k) => k.startsWith('guard:')), 'the only probe writes are its rate counter: ' + JSON.stringify(putKeys));
+  assert.equal(putKeys.filter((k) => !k.startsWith('guard:')).length, 0, 'the probe is DRY: zero non-guard KV writes, zero jobs, zero publishes');
   m.restore();
   resetRing();
 });

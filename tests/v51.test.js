@@ -11,7 +11,7 @@
  *   4. opensubsStremio lang normalization (2B codes, ISO-1, full names);
  *   5. the 50-subrequest budget: a cold full-movie si translation costs ≤ 25
  *      subrequests (combined [sin,eng] search + fast-only pivots);
- *   6. poisoned no-source KV auto-heal (schemaVer 51 + 15-min TTL + ?fresh=1);
+ *   6. poisoned no-source KV auto-heal (schemaVer 52 + 15-min TTL + ?fresh=1);
  *   7. honest error codes: download-failed vs no-source vs provider-failed;
  *   8. the keyless google_gtx fallback (batch shape, [null,null]-style and
  *      captcha-HTML rejection, ZWJ verbatim, pa 403 → gtx failover);
@@ -272,8 +272,10 @@ test('cold full-movie si translation (search + download + translation) ≤ 25 su
 test('fast pivot path: non-English pivots probe ONLY tsdb + stremio (never Lankan, never keyed sources)', async () => {
   const origFetch = globalThis.fetch;
   const hits = { tsdb: 0, stremio: 0, os: 0, lankan: 0, subdl: 0, subsource: 0, cinemeta: 0 };
+  // v5.2.1: real Devanagari — the pivot base-language script check rejects
+  // romanized "Hindi line N" fixtures (Muse Blocker D: mislabeled bases)
   const HI_SRT = Array.from({ length: 40 }, (_, i) =>
-    `${i + 1}\n00:00:${String(i % 60).padStart(2, '0')},000 --> 00:00:${String(i % 60).padStart(2, '0')},900\nHindi line ${i + 1}`).join('\n\n') + '\n';
+    `${i + 1}\n00:00:${String(i % 60).padStart(2, '0')},000 --> 00:00:${String(i % 60).padStart(2, '0')},900\nहिन्दी पंक्ति ${i + 1}`).join('\n\n') + '\n';
   globalThis.fetch = async (url, init) => {
     const u = String(url);
     if (u.indexOf('rest.opensubtitles.org') >= 0) { hits.os++; return new Response(JSON.stringify([]), { status: 200 }); }
@@ -325,16 +327,16 @@ test('errorJobIsStale: a v5.0-shaped poisoned no-source entry (no schemaVer) is 
 });
 
 test('errorJobIsStale: a fresh v5.1 no-source is authoritative for 15 minutes only', () => {
-  const fresh = { status: 'error', errorCode: 'no-source', schemaVer: 51, updatedAt: Date.now() - 60 * 1000 };
+  const fresh = { status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: Date.now() - 60 * 1000 };
   assert.equal(errorJobIsStale(fresh), false);
-  const fifteenMin = { status: 'error', errorCode: 'no-source', schemaVer: 51, updatedAt: Date.now() - 15 * 60 * 1000 - 1000 };
+  const fifteenMin = { status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: Date.now() - 15 * 60 * 1000 - 1000 };
   assert.equal(errorJobIsStale(fifteenMin), true, 'never forever');
 });
 
 test('errorJobIsStale: download/provider failures expire after 60 seconds', () => {
-  const fresh = { status: 'error', errorCode: 'download-failed', schemaVer: 51, updatedAt: Date.now() - 30 * 1000 };
+  const fresh = { status: 'error', errorCode: 'download-failed', schemaVer: 52, updatedAt: Date.now() - 30 * 1000 };
   assert.equal(errorJobIsStale(fresh), false);
-  const old = { status: 'error', errorCode: 'provider-failed', schemaVer: 51, updatedAt: Date.now() - 61 * 1000 };
+  const old = { status: 'error', errorCode: 'provider-failed', schemaVer: 52, updatedAt: Date.now() - 61 * 1000 };
   assert.equal(errorJobIsStale(old), true);
 });
 
@@ -352,7 +354,7 @@ test('putJob: error jobs carry the KV TTL (no-source 900 s, others 60 s)', async
   await putJob(env, { id: 'movie:tt0000002:0:0', status: 'done' });
   const donePut = kv.puts.find((p) => p.k === 'job:movie:tt0000002:0:0');
   assert.equal(donePut.opts, undefined);
-  assert.equal(SCHEMA_VER, 51);
+  assert.equal(SCHEMA_VER, 52); // v5.2 — the schema/token bump
 });
 
 test('/sub/v5: a POISONED pre-5.1 no-source KV entry auto-retries instead of answering 404 forever', async () => {
@@ -407,7 +409,7 @@ test('/sub/v5?fresh=1: a FRESH no-source is bypassed and retried on demand', asy
   const kv = kvMock();
   const token = v5JobToken('movie', 'tt0133093', 0, 0, 'si');
   await kv.put('job:movie:tt0133093:0:0', JSON.stringify({
-    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'no-source', schemaVer: 51,
+    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'no-source', schemaVer: 52,
     updatedAt: Date.now(), lang: 'si', error: 'no subtitle source found in any language (English, Hindi, Tamil, Spanish, French, Korean, Japanese)',
   }));
   const origFetch = globalThis.fetch;
@@ -495,7 +497,7 @@ test('/sub/v5 error responses carry the REAL errorCode + land in the diag ring',
   const kv = kvMock();
   const token = v5JobToken('movie', 'tt0133093', 0, 0, 'si');
   await kv.put('job:movie:tt0133093:0:0', JSON.stringify({
-    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'provider-failed', schemaVer: 51,
+    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'provider-failed', schemaVer: 52,
     updatedAt: Date.now(), lang: 'si', error: 'all translation providers failed — gemini: 429 quota',
   }));
   const r = await handleRequest(new Request(ORIGIN + '/sub/' + token + '.srt'), { SUBS_KV: kv }, { waited: [], waitUntil() {} });
@@ -600,11 +602,11 @@ test('Tab 4 UI: the E2E button + panel exist; the flow is textContent-only', asy
 });
 
 test('version: 5.1.0 everywhere the contract reads it', async () => {
-  assert.equal(PIPELINE_VERSION, '5.1.0');
+  assert.equal(PIPELINE_VERSION, '5.2.1');
   const m = manifestBody('https://x.example');
-  assert.equal(m.version, '5.1.0');
+  assert.equal(m.version, '5.2.1');
   const h = await (await handleRequest(new Request(ORIGIN + '/api/diag'), { SUBS_KV: kvMock() })).json();
-  assert.equal(h.version, '5.1.0');
+  assert.equal(h.version, '5.2.1');
   assert.ok(h.subrequests && typeof h.subrequests.used === 'number', 'the live subrequest budget is reported');
 });
 

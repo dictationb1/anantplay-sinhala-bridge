@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>සිංහල · தமிழ் උපසිරැසි පාලම</h1>
-  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5.1 — one URL, every device, Official AnantPlay unmodified</p>
+  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5.2.1 — one URL, every device, Official AnantPlay unmodified</p>
   <nav id="tabs" aria-label="sections">
     <button id="tabSetup" class="tab active" type="button">1 · සැකසුම · Setup</button>
     <button id="tabPre" class="tab" type="button">2 · පෙර-පරිවර්තනය · Pre-translate</button>
@@ -72,7 +72,7 @@
   <section class="card">
     <h2>චිත්‍රපටිය පෙරමග් පරිවර්තනය · Pre-warm a movie / series</h2>
     <p class="hint">Search by title or IMDb id — the bridge resolves it (Cinemeta), then pre-translates
-      Sinhala <b>and</b> Tamil into the permanent cache. When you open the movie in AnantPlay later, the
+      Sinhala <b>and</b> Tamil into the bridge cache (24 h TTL; a later correction overwrites it and rotates the URL). When you open the movie in AnantPlay later, the
       subtitles are already warm (&lt; 50 ms for every user, forever).</p>
     <div class="grid">
       <label>නම / IMDb (Title or IMDb id)
@@ -151,6 +151,40 @@
 
 <!-- ── Tab 4: Troubleshoot & Report (the 1-tap diagnostic log) ─────────── -->
 <main id="diagPane" class="pane" hidden>
+  <section class="card">
+    <h2>ගැටලුව තිබෙන චිත්‍රපටයේ ලොගය · Per-title Troubleshoot Log (v5.2.1)</h2>
+    <p class="hint">ONE privacy-scrubbed log per problem title: what identity was received, which sources
+      were considered/rejected and why, which file was chosen, its timing statistics, translation
+      integrity, and a <b>suspected-layer verdict</b> (bridge / source file / translation / app-side).
+      Copy or download it and share with the AnantPlay developer or another AI agent (Arena).</p>
+    <div class="grid">
+      <label>IMDb id (use Resolve in Tab 2 first)
+        <input id="tsImdb" placeholder="tt0133093" autocomplete="off">
+      </label>
+      <label>වර්ගය (Type)
+        <select id="tsType">
+          <option value="movie">movie</option>
+          <option value="series">series</option>
+        </select>
+      </label>
+      <label>Season
+        <input id="tsSeason" placeholder="1" inputmode="numeric" autocomplete="off">
+      </label>
+      <label>Episode
+        <input id="tsEpisode" placeholder="2" inputmode="numeric" autocomplete="off">
+      </label>
+    </div>
+    <div class="row">
+      <button id="btnTroubleshoot" class="primary" type="button">ලොගය ගන්න · Get troubleshoot log</button>
+      <button id="btnTsCopy" type="button">පිටපත් · Copy Markdown</button>
+      <button id="btnTsDownload" type="button">බාගන්න · Download .md</button>
+      <button id="btnTsDownloadJson" type="button">Download .json</button>
+    </div>
+    <p id="tsVerdict" class="line" role="status" hidden></p>
+    <p id="tsMsg" class="msg" role="status"></p>
+    <textarea id="tsOut" readonly rows="18" aria-label="Per-title troubleshoot log (Markdown)" placeholder="The shareable per-title log appears here…"></textarea>
+  </section>
+
   <section class="card">
     <h2>දෝෂ සොයන්න · Bridge &amp; provider health</h2>
     <p class="hint">Live from <code>/api/diag</code> — privacy-safe: no API keys, no tokens, no IPs.

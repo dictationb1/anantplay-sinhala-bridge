@@ -62,6 +62,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent          # repo root
 PUBLIC = ROOT / "bridge-ui" / "public"
 STORE = ROOT / "local-server" / "subs"
+
+# Single source of truth for the version this local server reports. It MUST
+# equal worker/src/pipeline.js PIPELINE_VERSION and package.json "version" —
+# tests/version.test.js enforces all three agree, so a partial bump fails a
+# gate instead of shipping a server that reports a stale version.
+PIPELINE_VERSION = "5.2.1"
 TTL = 24 * 3600
 UA_OS = "TemporaryUserAgent"                            # OpenSubtitles legacy REST UA (SubOs.java:26)
 UA_GENERIC = "Mozilla/5.0 (X11; Linux x86_64) AnantPlaySiBridge/2.1 (local)"
@@ -72,6 +78,9 @@ MAX_PUBLISH = 2 * 1024 * 1024           # 2 MiB finished .srt cap
 MAX_BODY = MAX_PUBLISH * 2              # raw HTTP body cap (JSON/b64 envelope)
 MAX_REDIRECTS = 3
 TIMEOUT = 15
+# v5.2 parity: the per-SOURCE search timeout the Worker uses (lib.js
+# SOURCE_TIMEOUT_MS = 2500) — a slow Lankan site must never stall a listing.
+SOURCE_TIMEOUT = 2.5
 
 # Subtitle providers /api/fetch-sub may download from. Subdomains match too.
 # v5 parity with worker/src/lib.js DEFAULT_ALLOWED_HOSTS (the unified fleet).
@@ -380,7 +389,7 @@ def manifest(origin: str) -> dict:
         "id": "anantplay.si.subs.bridge",
         "name": "AnantPlay Sinhala/Tamil Subtitle Bridge (local)",
         "description": "සිංහල + தமிழ் උපසිරැසි — local zero-cloud mirror: human Sinhala/Tamil/English subtitles (OpenSubtitles, SubDL, PirateLK) over your LAN.",
-        "version": "5.1.0",
+        "version": PIPELINE_VERSION,
         "resources": ["subtitles"],
         "types": ["movie", "series"],
         "idPrefixes": ["tt"],
@@ -410,40 +419,56 @@ def get_srt(token: str):
 
 # ─────────────────────────── upstream providers ───────────────────────────
 def open_subs_search(imdb: str, season: int, episode: int, langs=("sin", "eng"), status_sink=None):
-    url = "https://rest.opensubtitles.org/search/imdbid-" + urllib.parse.quote(imdb)
-    url += "/sublanguageid-" + ",".join(langs)
-    if season:
-        url += f"/season-{season}"
-    if episode and episode > 0:
-        url += f"/episode-{episode}"
-    try:
-        raw = safe_http_get(url, {"User-Agent": UA_OS, "Accept": "application/json"})
-        if status_sink:
-            status_sink(200)
-        arr = json.loads(raw.decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        if status_sink:
-            status_sink(e.code)
-        return []
-    except Exception:
-        return []
-    if not isinstance(arr, list):
+    """v5.2 parity fix: ONE sublanguageid per request (the live comma form
+    answers HTTP 400 'multiple values per parameter are not supported' —
+    LIVE-PROVEN 2026-11-30 on the Worker side), imdb digits zero-padded to 7
+    (anything else 302s to the canonical form), results merged and sorted by
+    downloads exactly like the Worker's lib.js openSubsSearch."""
+    digits = re.sub(r"\D", "", imdb.replace("tt", "", 1)) if imdb.startswith("tt") else re.sub(r"\D", "", imdb)
+    if not digits or len(digits) > 9:
         return []
     out = []
-    for r in arr[:40]:
-        if not r.get("SubDownloadLink"):
+    for lang in langs:
+        url = "https://rest.opensubtitles.org/search/imdbid-" + digits.zfill(7)
+        url += "/sublanguageid-" + urllib.parse.quote(lang)
+        if season:
+            url += f"/season-{season}"
+        if episode and episode > 0:
+            url += f"/episode-{episode}"
+        try:
+            raw = safe_http_get(url, {"User-Agent": UA_OS, "Accept": "application/json"}, timeout=SOURCE_TIMEOUT)
+            if status_sink:
+                status_sink(200)
+            arr = json.loads(raw.decode("utf-8", "replace"))
+        except urllib.error.HTTPError as e:
+            if status_sink:
+                status_sink(e.code)
             continue
-        out.append({
-            "provider": "opensubtitles",
-            "id": str(r.get("IDSubtitleFile", "")),
-            "url": r["SubDownloadLink"],
-            "lang": r.get("SubLanguageID", r.get("ISO639", "en")),
-            "release": r.get("MovieReleaseName", r.get("SubFileName", "")),
-            "format": "srt",
-            "hearingImpaired": str(r.get("SubHearingImpaired", "0")) == "1",
-            "downloads": int(r.get("SubDownloadsCnt", 0) or 0),
-        })
-    return out
+        except Exception:
+            continue
+        if not isinstance(arr, list):
+            continue
+        for r in arr:
+            if not r.get("SubDownloadLink"):
+                continue
+            if str(r.get("SubBad", "0")) == "1":
+                continue
+            link = r["SubDownloadLink"]
+            # legacy links come http://; https works on the same host
+            if link.startswith("http://"):
+                link = "https://" + link[len("http://"):]
+            out.append({
+                "provider": "opensubtitles",
+                "id": str(r.get("IDSubtitleFile", "")),
+                "url": link,
+                "lang": r.get("SubLanguageID", r.get("ISO639", "en")),
+                "release": r.get("MovieReleaseName", r.get("SubFileName", "")),
+                "format": "srt",
+                "hearingImpaired": str(r.get("SubHearingImpaired", "0")) == "1",
+                "downloads": int(r.get("SubDownloadsCnt", 0) or 0),
+            })
+    out.sort(key=lambda x: -(x.get("downloads") or 0))
+    return out[:40]
 
 
 def subdl_search(imdb: str, season: int, episode: int, api_key: str, status_sink=None):
@@ -506,6 +531,29 @@ def piratelk_search(imdb: str, title_hint: str):
         "hearingImpaired": False,
         "downloads": 0,
     }]
+
+
+SINHALA_RE = re.compile(r"[\u0D80-\u0DFF]")
+TAMIL_RE = re.compile(r"[\u0B80-\u0BFF]")
+
+
+def carries_script(text: str, os_lang: str) -> bool:
+    """v5.2 parity fix: the upstream mislabel guard (a 'sin' file that is
+    really English must never be published as Sinhala) — the same >= 60%
+    rule as the Worker's carriesScriptOfLang."""
+    script = SINHALA_RE if os_lang in ("si", "sin") else (TAMIL_RE if os_lang in ("ta", "tam") else None)
+    if script is None:
+        return True
+    meaningful = ok = 0
+    for block in text.split("\n\n"):
+        lines = [ln for ln in block.split("\n") if ln.strip() and "-->" not in ln and not ln.strip().isdigit()]
+        for ln in lines:
+            stripped = re.sub(r"[-\u2013#\s.,!?'\"\u2026:;]", "", ln)
+            if len(stripped) >= 2:
+                meaningful += 1
+                if script.search(ln):
+                    ok += 1
+    return meaningful == 0 or ok / meaningful >= 0.6
 
 
 def fetch_upstream_sub(url: str) -> str:
@@ -727,6 +775,14 @@ class Handler(BaseHTTPRequestHandler):
         except Exception as e:
             self._bytes(("upstream subtitle failed: " + str(e) + "\n").encode(), "text/plain; charset=utf-8", 502)
             return
+        # v5.2 parity fix: the upstream mislabel guard — a file labelled si/ta
+        # that carries no si/ta script is NOT published as that language
+        if not carries_script(text, str(payload.get("l") or "")):
+            record_event("source", "human-token", "mislabel", None, 0,
+                         "file labeled " + str(payload.get("l")) + " fails the script check — not published")
+            self._json({"ok": False, "errorCode": "download-failed",
+                        "error": "upstream file labeled " + str(payload.get("l")) + " does not carry its language script (mislabeled upstream)"}, 502)
+            return
         try:
             if not path.exists():
                 path.write_text(text, encoding="utf-8")
@@ -782,7 +838,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lang": os_code,
                     "subtitleFileName": str(r.get("release") or "subtitle")[:120] + ".srt",
                 })
-        self._json({"ok": True, "version": "5.1.0", "subtitles": entries,
+        self._json({"ok": True, "version": PIPELINE_VERSION, "subtitles": entries,
                     "cacheMaxAge": 300, "staleRevalidate": 3600,
                     "note": "local zero-cloud server: human subtitles only — deploy the Worker for auto-translation"})
 
@@ -863,7 +919,7 @@ class Handler(BaseHTTPRequestHandler):
             providers[pid] = {"configured": False, "label": label, "kind": kind,
                               "breaker": {"state": "ok", "cooldownSec": 0}}
         body = {
-            "ok": True, "version": "5.1.0",
+            "ok": True, "version": PIPELINE_VERSION,
             "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "mode": "local",
             "runtime": {"kvBound": False, "aiBound": False, "storage": "local-disk",
@@ -890,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_status(self):
         groq = bool((self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip())
         self._json({
-            "ok": True, "version": "5.1.0", "mode": "local",
+            "ok": True, "version": PIPELINE_VERSION, "mode": "local",
             "storage": "local-disk",
             "secrets": {"azure": False, "google_v3": False, "gemini": False,
                         "subdl": bool(os.environ.get("SUBDL_API_KEY")),
@@ -953,7 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # v5: liveness + status + the 1-tap diagnostic log (Worker parity)
         if p == "/health":
-            self._json({"ok": True, "status": "ok", "version": "5.1.0", "mode": "local",
+            self._json({"ok": True, "status": "ok", "version": PIPELINE_VERSION, "mode": "local",
                         "storage": "local-disk",
                         "sources": [{"id": f["adapter"], "label": f["label"], "tier": f["tier"], "key": f["keyNeeded"]}
                                     for f in SOURCE_FLEET],

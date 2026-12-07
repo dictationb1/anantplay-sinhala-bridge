@@ -19,7 +19,7 @@ URLs** and the same Stremio-addon contract.
 ```bash
 cd anantplay-si-subs-bridge
 npm ci                 # installs the pinned wrangler (dev-only)
-npx wrangler login     # once
+npx wrangler login   # headless/CI: export CLOUDFLARE_API_TOKEN + CLOUDFLARE_ACCOUNT_ID instead (no browser)
 
 # KV (STRONGLY recommended — the permanent translation cache + job store), free forever:
 npx wrangler kv namespace create SUBS_KV   # prints id = "…" → paste into wrangler.toml

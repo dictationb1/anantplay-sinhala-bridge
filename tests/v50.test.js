@@ -37,7 +37,11 @@ const HUMAN_SI_SRT = Array.from({ length: 12 }, (_, i) =>
   `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i).padStart(2, '0')},900\nමිනිස් පේළිය ${i + 1}`).join('\n\n') + '\n';
 const EN_SRT = Array.from({ length: 40 }, (_, i) =>
   `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i).padStart(2, '0')},900\nEnglish line ${i + 1}`).join('\n\n') + '\n';
-const HI_SRT = EN_SRT.replace(/English/g, 'Hindi');   // a pivot-only movie: NO English anywhere
+// v5.2.1: the Hindi pivot fixture MUST carry real Devanagari — the pipeline's
+// base-language script check (Muse Blocker D) rejects romanized/English-labeled
+// "Hindi" files, which is exactly the behavior the fix enforces.
+const HI_SRT = Array.from({ length: 40 }, (_, i) =>
+  `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i).padStart(2, '0')},900\nहिन्दी पंक्ति ${i + 1}`).join('\n\n') + '\n';   // a pivot-only movie: NO English anywhere
 
 function mockV5(opts) {
   const o = opts || {};
@@ -131,12 +135,12 @@ function mockV5(opts) {
 
 // ── §1 the manifest ───────────────────────────────────────────────────────────
 
-test('manifest: Stremio v3 shape — resources/types/idPrefixes/version 5.1.0', async () => {
+test('manifest: Stremio v3 shape — resources/types/idPrefixes/version 5.2.1', async () => {
   const m = manifestBody('https://x.example');
   assert.equal(m.resources[0], 'subtitles');
   assert.deepEqual(m.types, ['movie', 'series']);
   assert.deepEqual(m.idPrefixes, ['tt']);
-  assert.equal(m.version, '5.1.0');
+  assert.equal(m.version, '5.2.1');
   assert.ok(m.name && m.description.includes('සිංහල'));
   const res = await handleRequest(new Request(ORIGIN + '/manifest.json'), {});
   assert.equal(res.status, 200);
@@ -287,10 +291,25 @@ test('tampered v5 human token → 400 blocked (private host / bad scheme / off-l
     'https://user:pass@dl.opensubtitles.org/x.gz',
     'https://dl.opensubtitles.org:8080/x.gz',
   ]) {
-    const tok = encodeV5Token({ k: 'h', u: evil, l: 'sin' });
+    const tok = encodeV5Token({ k: 'h', u: evil, l: 'sin', s: 0, e: 0, v: 52 });
     const res = await handleRequest(new Request(ORIGIN + '/sub/' + tok + '.srt'), { SUBS_KV: kv });
     assert.ok(res.status === 400 || res.status === 502, evil + ' → ' + res.status);
     if (res.status === 502) assert.ok(/blocked|refused|not allow/i.test(await res.text()), '502 only from a REAL blocked upstream fetch');
+  }
+});
+
+test('pre-schema human tokens are REFUSED at decode (never fetched, never served)', async () => {
+  const kv = kvMock();
+  for (const payload of [
+    { k: 'h', u: 'http://127.0.0.1/x.srt', l: 'sin' },                       // no v at all
+    { k: 'h', u: 'https://evil.example/x.srt', l: 'sin', v: 51 },            // old schema
+    { k: 'h', u: 'https://dl.opensubtitles.org/x.gz', l: 'sin', v: 4 },      // v4-era
+  ]) {
+    const tok = encodeV5Token(payload);
+    const res = await handleRequest(new Request(ORIGIN + '/sub/' + tok + '.srt'), { SUBS_KV: kv });
+    assert.ok(res.status === 404 || res.status === 400, JSON.stringify(payload) + ' → ' + res.status);
+    const body = await res.text();
+    assert.ok(/unknown|invalid|token|expired|not found/i.test(body), 'honest refusal: ' + body.slice(0, 60));
   }
 });
 
@@ -347,15 +366,23 @@ test('pivot order: target excluded, en first, hi second (languages.js)', () => {
 
 test('dedupeAndRank: URL + release dedupe, Lankan tier before global before ai', () => {
   const out = dedupeAndRank([
-    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5 },
-    { provider: 'piratelk', url: 'https://b/y.zip', release: 'Movie (2026) Piratelk', lang: 'sin', tier: 0, downloads: 0 },
-    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'dup url', lang: 'sin', tier: 1, downloads: 5 },
-    { provider: 'opensubtitles', url: 'https://c/z.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5 },
-    { provider: 'thesubtitledb', url: 'https://d/ai.gz', release: 'Whisper AI.srt', lang: 'sin', tier: 2, downloads: 99, ai: true },
+    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5, identity: 'imdb-exact' },
+    { provider: 'piratelk', url: 'https://b/y.zip', release: 'Movie (2026) Piratelk', lang: 'sin', tier: 0, downloads: 0, identity: 'imdb' },
+    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'dup url', lang: 'sin', tier: 1, downloads: 5, identity: 'imdb-exact' },
+    { provider: 'opensubtitles', url: 'https://c/z.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5, identity: 'imdb-exact' },
+    { provider: 'thesubtitledb', url: 'https://d/ai.gz', release: 'Whisper AI.srt', lang: 'sin', tier: 2, downloads: 99, ai: true, identity: 'imdb-exact' },
   ]);
   assert.equal(out.length, 3);
   assert.equal(out[0].provider, 'piratelk');
   assert.equal(out[out.length - 1].tier, 2);
+  // v5.2: a Lankan row with NO identity stamp is dropped entirely (the
+  // irrelevance cut-off — a pre-v5.2 cached artifact must never resurface)
+  const out2 = dedupeAndRank([
+    { provider: 'piratelk', url: 'https://b/y.zip', release: 'unstamped', lang: 'sin', tier: 0 },
+    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, identity: 'imdb-exact' },
+  ]);
+  assert.equal(out2.length, 1);
+  assert.equal(out2[0].provider, 'opensubtitles');
 });
 
 test('searchHumanSubs: never throws, groups by osCode, failed legs reported', async () => {
@@ -475,7 +502,7 @@ test('the ?lang= path: translating body now carries the deterministic sin entry'
 test('/health + /api/status: the v5 fields (sources, whisper, pivotOrder)', async () => {
   const m = mockV5();
   const h = await (await handleRequest(new Request(ORIGIN + '/health'), { SUBS_KV: kvMock(), GROQ_API_KEY: 'k' })).json();
-  assert.equal(h.version, '5.1.0');
+  assert.equal(h.version, '5.2.1');
   assert.equal(h.sources.length, 9);
   assert.equal(h.whisper.groq, true);
   assert.equal(h.whisper.workers_ai, false);

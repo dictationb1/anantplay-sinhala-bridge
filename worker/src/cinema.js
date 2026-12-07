@@ -26,14 +26,30 @@
  */
 
 import { langOf, isKnownLang, scriptReOf } from './languages.js';
+import { fetchPinnedPage, readPageText, noteFetchBudget } from './lib.js';
 
 // ── 1. Cinemeta context (KV-cached) ─────────────────────────────────────────
 
 const CTX_TTL_MS = 30 * 24 * 60 * 60 * 1000; // a movie's metadata never changes
 const FORMAL_GENRES = ['history', 'epic', 'war', 'period', 'biography', 'documentary'];
 
+/** v5.2: the Cinemeta base now honours CINEMETA_BASE (the documented lab
+ *  override the rest of the pipeline already uses) — cinema.js used to
+ *  hardcode the URL and bypass the override entirely. */
+function cinemetaCtxBase(env) {
+  const raw = String((env && env.CINEMETA_BASE) || '').trim() || 'https://v3-cinemeta.strem.io';
+  try {
+    const u = new URL(raw);
+    const loopback = u.hostname === 'localhost' || u.hostname === '127.0.0.1' || u.hostname === '[::1]';
+    if (u.protocol !== 'https:' && !loopback) return 'https://v3-cinemeta.strem.io';
+    if (u.username || u.password) return 'https://v3-cinemeta.strem.io';
+    return u.origin;
+  } catch (e) {
+    return 'https://v3-cinemeta.strem.io';
+  }
+}
+
 async function cinemetaContext(env, type, imdb, kvGet, kvPut, fetchImpl) {
-  const f = fetchImpl || fetch;
   const key = 'ctx:' + type + ':' + imdb;
   const cached = await kvGet(key).catch(() => null);
   if (cached) {
@@ -44,10 +60,21 @@ async function cinemetaContext(env, type, imdb, kvGet, kvPut, fetchImpl) {
   }
   let meta = null;
   try {
-    const res = await f('https://v3-cinemeta.strem.io/meta/' + type + '/' + imdb + '.json', {
-      signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
-    });
-    if (res.ok) meta = (await res.json()).meta || null;
+    // v5.2 fetch-policy fix: the context fetch runs through the SAME pinned
+    // same-host redirect validation + 5 MB cap + subrequest budget counter as
+    // every other upstream fetch (the v5.1 direct fetch() bypassed all three
+    // and never honoured CINEMETA_BASE).
+    if (fetchImpl) {
+      const res = await fetchImpl(cinemetaCtxBase(env) + '/meta/' + type + '/' + imdb + '.json', {
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(10000) : undefined,
+      });
+      if (res.ok) meta = (await res.json()).meta || null;
+    } else {
+      noteFetchBudget();
+      const res = await fetchPinnedPage(cinemetaCtxBase(env) + '/meta/' + type + '/' + imdb + '.json',
+        { 'User-Agent': 'AnantPlaySiBridge/5.2', 'Accept': 'application/json' }, 10000);
+      if (res.ok) meta = JSON.parse(await readPageText(res)).meta || null;
+    }
   } catch (e) { /* context is best-effort — polish proceeds generic */ }
   const ctx = {
     fetchedAt: Date.now(),

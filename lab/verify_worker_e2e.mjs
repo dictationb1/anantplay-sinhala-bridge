@@ -78,11 +78,16 @@ function startMockGemini() {
         try {
           const j = JSON.parse(body);
           const prompt = j.contents[0].parts[0].text;
-          const lines = prompt.split('\n').filter((l) => /^\d+\|/.test(l));
-          out = lines.map((l) => {
-            const m = /^(\d+)\|(.*)$/.exec(l);
-            return m[1] + '|[ලැබ්] ' + m[2] + ' සිංහල';
-          }).join('\n');
+          // v5.2 protocol: a cue may span multiple lines; continuation lines
+          // echo back under the SAME number (two-speaker cues must survive).
+          const parts = [];
+          let seen = false;
+          for (const line of prompt.split('\n')) {
+            const m = /^(\d+)\|(.*)$/.exec(line);
+            if (m) { seen = true; parts.push(m[1] + '|[ලැබ්] ' + m[2] + ' සිංහල'); continue; }
+            if (seen && line.trim()) parts.push('[ලැබ්] ' + line + ' සිංහල');
+          }
+          out = parts.join('\n');
         } catch (e) { out = ''; }
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify({ candidates: [{ content: { parts: [{ text: out }] }, finishReason: 'STOP' }] }));

@@ -146,6 +146,30 @@ check('report: ZERO secrets — the localStorage key never appears; privacy foot
   !report.includes(FAKE_KEY) && !report.includes('AIza')
   && report.includes('no API keys, tokens or IP addresses'));
 
+// ── v5.2: the per-title troubleshoot log card (Tab 4) ────────────────────────
+check('v5.2: the troubleshoot card exists with all four controls',
+  !!$('btnTroubleshoot') && !!$('btnTsCopy') && !!($('btnTsDownload')) && !!($('btnTsDownloadJson'))
+  && !!$('tsImdb') && !!$('tsType') && !!$('tsSeason') && !!$('tsEpisode') && !!$('tsOut'));
+check('v5.2: the card copy mentions the suspected-layer verdict + the AI-agent share',
+  /suspected-layer|verdict/i.test(String(html)) && /AI agent|Arena|AnantPlay developer/.test(String(html)));
+
+// the real flow: the button drives the REAL /api/troubleshoot through the
+// worker handler (uiFetch) with the mocked upstreams above
+$('tsImdb').value = 'tt0133093';
+$('tsType').value = 'movie';
+$('btnTroubleshoot').click();
+await settle();
+await settle();
+check('v5.2: Get log fills the textarea with the per-title Markdown',
+  $('tsOut').value.includes('Troubleshoot Log') && $('tsOut').value.includes('SUSPECTED LAYER'), $('tsOut').value.slice(0, 90));
+check('v5.2: the verdict line is surfaced above the log',
+  $('tsVerdict').hidden === false && /app-side|bridge|source-file|translation|unknown/.test($('tsVerdict').textContent), $('tsVerdict').textContent);
+check('v5.2: the log carries NO cue text (privacy: no --> timings)',
+  !$('tsOut').value.includes('-->'));
+$('btnTsCopy').click();
+await settle();
+check('v5.2: Copy Markdown copies the log', (clipboard.text || '').includes('SUSPECTED LAYER'), (clipboard.text || '').slice(0, 60));
+
 globalThis.fetch = origFetch;
 resetRing();
 console.log(`ui.test.js — ${pass} PASS / ${fail} FAIL`);

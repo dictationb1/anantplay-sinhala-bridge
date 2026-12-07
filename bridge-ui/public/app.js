@@ -89,7 +89,7 @@
       clearList(list);
       if (!j.ok) { $('statusMsg').textContent = 'තත්ත්වය කියවිය නොහැකි විය — worker නොනැවතී / status unavailable'; return; }
       kvRow(list, 'Version', j.version);
-      kvRow(list, 'Storage', j.storage === 'kv' ? 'Cloudflare KV (permanent cache)'
+      kvRow(list, 'Storage', j.storage === 'kv' ? 'Cloudflare KV (24 h TTL · corrections overwrite · generation URLs)'
         : (j.storage === 'local-disk' ? 'Local disk (zero-cloud LAN server)' : 'Cache API + memory (bind SUBS_KV!)'), j.storage === 'kv' || j.storage === 'local-disk');
       kvRow(list, 'Sinhala chain', (j.translationChain || []).join(' → ') || 'none configured');
       kvRow(list, 'Pivot order (no English anywhere)', (j.pivotOrder || []).join(', '));
@@ -372,7 +372,7 @@
     var st = $('diagStatus');
     clearList(st);
     kvRow(st, 'Bridge version', 'v' + j.version + ' · ' + (j.generatedAt || ''), true);
-    kvRow(st, 'Storage', j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (permanent cache)' : 'cache+memory — bind SUBS_KV!', !!(j.runtime && j.runtime.kvBound));
+    kvRow(st, 'Storage', j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (24 h TTL · corrections overwrite)' : 'cache+memory — bind SUBS_KV!', !!(j.runtime && j.runtime.kvBound));
     kvRow(st, 'Workers AI [ai] binding', j.runtime && j.runtime.aiBound ? 'bound ✓' : 'not bound (optional)', !!(j.runtime && j.runtime.aiBound));
     kvRow(st, 'Sinhala chain', ((j.translation && j.translation.chainSi) || []).join(' → ') || 'none configured');
     kvRow(st, 'Tamil chain', ((j.translation && j.translation.chainTa) || []).join(' → ') || 'none configured');
@@ -470,7 +470,7 @@
     L.push('');
     L.push('- Generated: ' + (j.generatedAt || new Date().toISOString()));
     L.push('- Bridge: v' + j.version + ' · ' + location.origin);
-    L.push('- Storage: ' + (j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (permanent cache)' : 'cache+memory ⚠ (SUBS_KV NOT bound — bind it)'));
+    L.push('- Storage: ' + (j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (24 h TTL · corrections overwrite)' : 'cache+memory ⚠ (SUBS_KV NOT bound — bind it)'));
     L.push('- Workers AI [ai] binding: ' + (j.runtime && j.runtime.aiBound ? 'yes' : 'no'));
     L.push('- Sinhala chain: ' + (((j.translation && j.translation.chainSi) || []).join(' → ') || 'none configured'));
     L.push('- Tamil chain: ' + (((j.translation && j.translation.chainTa) || []).join(' → ') || 'none configured'));
@@ -696,6 +696,74 @@
     };
     if (lastDiag) finish(lastDiag);
     else loadDiag(null).then(function (j) { if (j) finish(j); });
+  });
+
+  // ── v5.2: the per-title troubleshoot log (GET /api/troubleshoot) ──────────
+  var lastTroubleMd = '';
+  function tsQuery() {
+    var imdb = ($('tsImdb').value || '').trim();
+    var type = $('tsType').value === 'series' ? 'series' : 'movie';
+    var s = parseInt($('tsSeason').value, 10) || 0;
+    var e = parseInt($('tsEpisode').value, 10) || 0;
+    var qs = '?imdb=' + encodeURIComponent(imdb) + '&type=' + type + (s ? '&season=' + s : '') + (e ? '&episode=' + e : '');
+    return { imdb: imdb, qs: qs };
+  }
+  function fetchTroubleMarkdown() {
+    var q = tsQuery();
+    if (!q.imdb) { $('tsMsg').textContent = 'IMDb id එකක් ලියන්න (Tab 2 හි Resolve එකෙන්) · enter an IMDb id (resolve a title in Tab 2 first)'; return Promise.resolve(null); }
+    $('tsMsg').textContent = 'ලොගය සාදමින්… · building the per-title log…';
+    return fetch('/api/troubleshoot' + q.qs + '&format=md', { headers: { 'Accept': 'text/markdown' } })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (md) {
+        lastTroubleMd = md;
+        $('tsOut').value = md;
+        $('tsMsg').textContent = 'සම්පූර්ණයි · log ready — copy or download it below';
+        var m = /\*\*SUSPECTED LAYER: (.+?)\*\*/.exec(md);
+        var v = $('tsVerdict');
+        if (m) { v.hidden = false; v.textContent = 'Suspected layer: ' + m[1] + ' — see the log below for evidence and next steps'; }
+        else { v.hidden = true; }
+        return md;
+      })
+      .catch(function (e) {
+        $('tsMsg').textContent = 'ලොගය ගැනීම අසාර්ථකයි · failed: ' + e.message;
+        return null;
+      });
+  }
+  $('btnTroubleshoot').addEventListener('click', function () { fetchTroubleMarkdown(); });
+  $('btnTsCopy').addEventListener('click', function () {
+    if (!lastTroubleMd) { fetchTroubleMarkdown(); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(lastTroubleMd).then(function () {
+        $('tsMsg').textContent = 'පිටපත් විය · Markdown copied ✓ — share it with the AnantPlay developer or Arena';
+      }, function () { $('tsMsg').textContent = 'පිටපත් කළ නොහැක — පහළ පෙළ තෝරා ගන්න · select the text below and copy manually'; });
+    } else {
+      $('tsMsg').textContent = 'පහළ පෙළ තෝරා ගන්න · select the text below and copy manually';
+    }
+  });
+  $('btnTsDownload').addEventListener('click', function () {
+    if (!lastTroubleMd) { $('tsMsg').textContent = 'පළමුව ලොගය ගන්න · get the log first'; return; }
+    var q = tsQuery();
+    var blob = new Blob([lastTroubleMd], { type: 'text/markdown' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'troubleshoot-' + (q.imdb || 'log') + '.md';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  $('btnTsDownloadJson').addEventListener('click', function () {
+    var q = tsQuery();
+    if (!q.imdb) { $('tsMsg').textContent = 'IMDb id එකක් ලියන්න · enter an IMDb id first'; return; }
+    fetch('/api/troubleshoot' + q.qs)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var blob = new Blob([JSON.stringify(j, null, 2)], { type: 'application/json' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'troubleshoot-' + (q.imdb || 'log') + '.json';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      })
+      .catch(function (e) { $('tsMsg').textContent = 'JSON බාගැනීම අසාර්ථකයි · failed: ' + e.message; });
   });
 
   // first paint of Tab 4 happens lazily on first open (zero cost until asked)

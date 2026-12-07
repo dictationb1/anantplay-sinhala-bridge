@@ -1,0 +1,69 @@
+From: AnantPlay Sinhala Bridge <bridge@anantplay-si-subs>
+Subject: [PATCH 03/6] year-aware-imdb-lookup
+
+Subs.imdbFor gains a year parameter: a release-year-equal Cinemeta hit beats
+the first hit, so remakes and same-named titles (Dune 1984 vs 2021) resolve
+to the right IMDb id. findSubs() passes the year parsed from the page title.
+v5.2.1: when the hits CARRY release years and NONE matches the requested
+year, imdbFor returns "" instead of silently falling back to the first hit —
+the year evidence says this page is a different movie/series, and
+wrong-identity subtitles are worse than no subtitles.
+---
+diff --git a/src/me/champdev/weblock/PlayerActivity.java b/src/me/champdev/weblock/PlayerActivity.java
+index 548c83e..630cc23 100644
+--- a/src/me/champdev/weblock/PlayerActivity.java
++++ b/src/me/champdev/weblock/PlayerActivity.java
+@@ -2419,8 +2419,12 @@ public class PlayerActivity extends Activity {
+         int[] pe = pageEpisode();
+         final int s = pe == null ? 0 : Math.max(1, pe[0]), e = pe == null ? 0 : pe[1];
+         final boolean needsEpisode = in.getBooleanExtra("series", false) && pe == null;
++        // The page title usually carries the release year ("Verity (2026)") — pass it
++        // so same-named titles and remakes resolve to the RIGHT IMDb id.
++        java.util.regex.Matcher ym = java.util.regex.Pattern.compile("[(\\[]((?:19|20)\\d{2})[)\\]]").matcher(String.valueOf(in.getStringExtra("pageTitle")));
++        final String pageYear = ym.find() ? ym.group(1) : null;
+         App.io.execute(() -> {
+-            String id = needsEpisode ? "" : imdb == null || !imdb.startsWith("tt") ? Subs.imdbFor(title, s > 0) : imdb;
++            String id = needsEpisode ? "" : imdb == null || !imdb.startsWith("tt") ? Subs.imdbFor(title, s > 0, pageYear) : imdb;
+             List<Subs.Sub> found = id.isEmpty() ? null : Subs.search(id, s, e, lang);
+             runOnUiThread(() -> {
+                 if (isFinishing() || player == null) return;
+diff --git a/src/me/champdev/weblock/Subs.java b/src/me/champdev/weblock/Subs.java
+index e850a09..4851272 100644
+--- a/src/me/champdev/weblock/Subs.java
++++ b/src/me/champdev/weblock/Subs.java
+@@ -625,8 +625,34 @@ final class Subs {
+ 
+     /** IMDb id of the best Cinemeta match for a page's title, "" when nothing matches. */
+     static String imdbFor(String title, boolean series) {
++        return imdbFor(title, series, null);
++    }
++
++    /**
++     * IMDb id of the best Cinemeta match for a page's title, "" when nothing matches.
++     * With a year, a release-year-equal hit beats the first hit: remakes and
++     * same-named titles (Dune 1984 vs 2021, The Matrix vs Resurrections) must
++     * not silently resolve to whichever Cinemeta lists first.
++     */
++    static String imdbFor(String title, boolean series, String year) {
+         List<Catalog.Title> hit = Catalog.list(series ? "series" : "movie", "search=" + android.net.Uri.encode(title));
+-        return hit == null || hit.isEmpty() ? "" : hit.get(0).id;
++        if (hit == null || hit.isEmpty()) return "";
++        if (year != null && year.matches("\\d{4}")) {
++            boolean anyYear = false;
++            for (Catalog.Title t : hit) {
++                String rel = t.releaseInfo == null ? "" : t.releaseInfo;
++                if (rel.contains(year)) return t.id;   // the year-equal hit wins
++                if (rel.matches(".*\\b(19|20)\\d{2}\\b.*")) anyYear = true;
++            }
++            // The hits CARRY release years and NONE matches the requested year:
++            // this page's title matches some other movie/series (a remake, a
++            // same-named title). Never silently resolve to the first hit —
++            // wrong-identity subtitles are worse than no subtitles.
++            if (anyYear) return "";
++        }
++        // No year evidence in the results (or none requested): the first hit
++        // is the only evidence there is.
++        return hit.get(0).id;
+     }
+ 
+     // OpenSubtitles' own codes that are not ISO languages

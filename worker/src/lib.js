@@ -8,6 +8,9 @@
  * Zero Node-only APIs: this file also runs inside workerd.
  */
 
+// identity.js is dependency-free (zero imports) — safe to share without cycles
+import { looksForcedOrHi } from './identity.js';
+
 // ─────────────────────────────────────────────────────────────────────────────
 // limits + security policy
 // ─────────────────────────────────────────────────────────────────────────────
@@ -272,7 +275,9 @@ function isSubtitleEntry(name) {
   return /\.srt$/.test(n) || /\.vtt$/.test(n);
 }
 
-/** Rank: prefer .srt in the archive root, then nested; then .vtt. Sinhala-named files rank higher. */
+/** Rank: prefer .srt in the archive root, then nested; then .vtt. Sinhala-named
+ *  files rank higher. v5.2.1: forced/HI/SDH tracks sink — they are dialogue-
+ *  partial and must never beat a full track (or win as a translation base). */
 function entryRank(e) {
   const n = String(e && e.name ? e.name : '').toLowerCase();
   let score = 0;
@@ -280,8 +285,9 @@ function entryRank(e) {
   if (n.endsWith('.vtt')) score += 40;
   const depth = n.split('/').length;
   score -= depth * 5; // shallower = better
-  if (/[සිංහල]|sinhala|(^|[-._])si\b|[-._]si[._-]|\.si\./.test(n)) score += 30;
+  if (/[\u0D80-\u0DFF]|sinhala|(^|[-._])si\b|[-._]si[._-]|\.si\./.test(n)) score += 30;
   if (n.length < 40) score += 10;
+  if (looksForcedOrHi(n)) score -= 80; // v5.2.1: forced/HI ranking fix
   return score;
 }
 
@@ -290,6 +296,80 @@ function pickBestEntry(entries) {
   if (!subs.length) return null;
   let best = subs[0];
   for (const e of subs) if (entryRank(e) > entryRank(best)) best = e;
+  return best;
+}
+
+/**
+ * v5.2.1: episode evidence of an archive entry NAME ("Season 2/E02.srt",
+ * "Show.S01E01E02.srt", "1x02", "ep 2"). Path separators are evidence
+ * separators; contiguous double-episode runs yield EVERY episode of the run;
+ * season may be absent (an "E02.srt" entry matches episode 2 of ANY season
+ * request). Returns { season (number|null), episodes: [numbers] } or null.
+ * Anchored like identity.js so "S01E23" can never match a request for E2.
+ */
+function entryEpisodeEvidence(name) {
+  const n = String(name || '');
+  let m = /s(\d{1,2})[\s._\/\\*-]*e(\d{1,3})(?!\d)/i.exec(n);
+  if (m) {
+    const episodes = [Number(m[2])];
+    let tail = n.slice(m.index + m[0].length);
+    const tailRe = /^(?:[\s._\/\\*-]*e(?:p(?:isode)?)?[\s._\/\\*-]*|[\s._\/\\*-]+)(\d{1,3})(?!\d)(?![0-9a-z])/i;
+    for (let guard = 0; guard < 4; guard++) {
+      const t = tailRe.exec(tail);
+      if (!t) break;
+      episodes.push(Number(t[1]));
+      tail = tail.slice(t[0].length);
+    }
+    return { season: Number(m[1]), episodes };
+  }
+  m = /(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)/.exec(n);
+  if (m) return { season: Number(m[1]), episodes: [Number(m[2])] };
+  // "Season 2/E02.srt" — joint season + episode evidence across a path
+  m = /season[\s._\/\\*-]*(\d{1,2})(?!\d)[\s._\/\\*-]*e(?:p(?:isode)?)?[\s._\/\\*-]*(\d{1,3})(?!\d)/i.exec(n);
+  if (m) return { season: Number(m[1]), episodes: [Number(m[2])] };
+  // episode-only ("E02.srt" / "ep 2"): season unknown
+  m = /(?:^|[\s._\/\\(\[-])e(?:p(?:isode)?)?[\s._\/\\*-]*(\d{1,3})(?!\d)(?![0-9a-z])/i.exec(n);
+  if (m) return { season: null, episodes: [Number(m[1])] };
+  // season-only ("Season 2.srt"): episode unknown
+  m = /season[\s._\/\\*-]*(\d{1,3})(?!\d)/i.exec(n);
+  if (m) return { season: Number(m[1]), episodes: [] };
+  return null;
+}
+
+/**
+ * v5.2.1 episode-aware archive entry selection — NEVER first-entry-wins and
+ * NEVER wrong-episode-wins. want: {season, episode}.
+ *   1. entries whose filename carries the requested episode (exact: season
+ *      matches or is absent; double-episode runs count for every run member);
+ *   2. otherwise, ONLY when the archive contains NO episode evidence at all
+ *      AND exactly one subtitle entry exists (a single-file repack), that
+ *      entry is served;
+ *   3. otherwise the request FAILS (returns null) — a known wrong-episode
+ *      entry is never served for a missing episode (the E04-requested,
+ *      pack-has-E01/E02 probe: reject, don't return E01).
+ * Forced/HI entries never win when a normal track exists.
+ * Traversal/__MACOSX/dotfile rejection is isSubtitleEntry's, unchanged. */
+function pickBestEntryFor(entries, want) {
+  const subs = entries.filter((e) => isSubtitleEntry(e.name) && e.usize <= MAX_UNCOMPRESSED_BYTES);
+  if (!subs.length) return null;
+  const s = Number(want && want.season) || 0;
+  const ep = Number(want && want.episode) || 0;
+  if (!(ep > 0)) return pickBestEntry(subs); // not an episode request
+  const exact = [], plain = [], other = [];
+  for (const e of subs) {
+    const ev = entryEpisodeEvidence(e.name);
+    if (!ev || !ev.episodes.length) plain.push(e);
+    else if ((ev.season === null || ev.season === s) && ev.episodes.indexOf(ep) >= 0) exact.push(e);
+    else other.push(e);
+  }
+  let pool;
+  if (exact.length) pool = exact;
+  else if (!other.length && plain.length === 1) pool = plain;   // single unnamed file
+  else return null;                                            // reject: wrong episode or unproven pack
+  const full = pool.filter((e) => !looksForcedOrHi(e.name));
+  const candidates = full.length ? full : pool;
+  let best = candidates[0];
+  for (const e of candidates) if (entryRank(e) > entryRank(best)) best = e;
   return best;
 }
 
@@ -359,10 +439,12 @@ async function inflateEntry(bytes, entry) {
   return readStreamCapped(stream, MAX_UNCOMPRESSED_BYTES);
 }
 
-/** Extract the best .srt/.vtt from a ZIP (Uint8Array) → {bytes, name} or null. */
-async function unzipBest(zipBytes) {
+/** Extract the best .srt/.vtt from a ZIP (Uint8Array) → {bytes, name} or null.
+ *  v5.2: `want` ({season, episode}) selects the entry matching the requested
+ *  episode from season packs — never first-entry-wins. */
+async function unzipBest(zipBytes, want) {
   const entries = zipEntries(zipBytes);
-  const best = pickBestEntry(entries);
+  const best = want ? pickBestEntryFor(entries, want) : pickBestEntry(entries);
   if (!best) return null;
   const bytes = await inflateEntry(zipBytes, best);
   return { bytes, name: best.name };
@@ -515,6 +597,16 @@ async function safeFetchBytes(rawUrl, opts) {
   const headers = o.headers || { 'User-Agent': OS_UA, 'Accept': '*/*' };
   const maxBytes = o.maxBytes || MAX_UPSTREAM_BYTES;
   let url = assertSafeUpstreamUrl(rawUrl, o);
+  // v5.2.1 (Muse G): key-gated providers get their credential injected into
+  // the OUTGOING REQUEST ONLY. Row URLs, human tokens and the fleet cache are
+  // always keyless — the key can never leak into a URL someone copies, a
+  // token payload or a cached artifact. Redirects start clean: the secret
+  // never follows a hop.
+  if (o.authParams && typeof o.authParams === 'object') {
+    for (const [k, v] of Object.entries(o.authParams)) {
+      if (v !== undefined && v !== null && String(v) !== '') url.searchParams.set(k, String(v));
+    }
+  }
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
     noteFetchBudget();
     const res = await fetch(url.toString(), {
@@ -555,20 +647,29 @@ function cacheStore() {
   }
 }
 
-/** Publish a finished .srt.
+/**
+ * Publish a finished .srt.
  * opts.token — force the token (pipeline jobs use a deterministic jobId-derived token so
  *              the URL is known before the translation finishes; /sub/<token>.srt then
  *              answers 202 progress while the job is still running).
- * opts.permanent — write without TTL (finished jobs are the permanent cache). */
+ * opts.permanent — write without TTL (finished jobs are the permanent cache).
+ * opts.keepFirst — rare: keep an existing blob (ad-hoc minted tokens).
+ *
+ * v5.2.1 (Muse A): the DEFAULT is OVERWRITE. The v5.2 keep-first default
+ * silently DROPPED corrections (the old blob kept winning under the same
+ * token) and every call site had to remember `force`. A corrected artifact
+ * must replace the old one — that is the whole point of correcting it. The
+ * generation-hashed token scheme still gives corrected content its own NEW
+ * URL on top of this.
+ */
 async function publishSrt(env, text, opts) {
   const o = opts || {};
   const token = o.token || (await sha256Hex(text)).slice(0, TOKEN_LEN);
   const key = 'sub:' + token;
   const ttl = o.permanent ? undefined : TTL_SECONDS;
+  const keepFirst = !!o.keepFirst && !o.force;
   if (env && env.SUBS_KV) {
-    if (o.force) {
-      // v4.1 two-stage swap: OVERWRITE the blob under the SAME token (the
-      // cinema polish upgrades a published base-nmt .srt in place).
+    if (!keepFirst) {
       await env.SUBS_KV.put(key, text, ttl ? { expirationTtl: ttl } : undefined);
     } else {
       // metadata-only write refreshes TTL without re-uploading the blob
@@ -580,7 +681,7 @@ async function publishSrt(env, text, opts) {
     if (c) {
       const req = new Request(CACHE_STORE_ORIGIN + '/sub/' + token + '.srt');
       const hit = await c.match(req);
-      if (!hit || o.force) {
+      if (!hit || !keepFirst) {
         await c.put(req, new Response(text, {
           headers: { 'Content-Type': 'application/x-subrip; charset=utf-8', 'Cache-Control': 'public, max-age=' + (o.permanent ? 31536000 : TTL_SECONDS) },
         }));
@@ -667,6 +768,18 @@ async function getSrt(env, token) {
   if (!c) return null;
   const hit = await c.match(new Request(CACHE_STORE_ORIGIN + '/sub/' + token + '.srt'));
   return hit ? await hit.text() : null;
+}
+
+/** v5.2.1: delete a stored artifact (stale-schema blobs must never be served). */
+async function deleteStoredSrt(env, token) {
+  if (!isValidToken(token)) return;
+  if (env && env.SUBS_KV) {
+    if (typeof env.SUBS_KV.delete === 'function') { await env.SUBS_KV.delete('sub:' + token); return; }
+    await env.SUBS_KV.put('sub:' + token, '', 1);
+    return;
+  }
+  const c = cacheStore();
+  if (c) await c.delete(new Request(CACHE_STORE_ORIGIN + '/sub/' + token + '.srt')).catch(() => {});
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -780,6 +893,11 @@ function stremioOsBase(env) {
 
 async function stremioOsSearch(type, imdb, season, episode, langs, env, timeoutMs) {
   const want = langs && langs.length ? langs : ['sin', 'eng'];
+  // v5.2 FIX (the 0→1 coercion): a series request WITHOUT season/episode
+  // identity must NOT silently query S01E01 — that answers E01 files which
+  // would be wrong-episode rows for every other episode of the show. With no
+  // episode identity there are no episode-specific rows from this source.
+  if (type === 'series' && (!(Number(season) > 0) || !(Number(episode) > 0))) return [];
   const path = (type === 'series'
     ? 'series/' + imdb + ':' + Math.max(1, season || 1) + ':' + Math.max(1, episode || 1)
     : 'movie/' + imdb) + '.json';
@@ -873,11 +991,13 @@ async function pirateLkSearch(imdb, titleHint) {
   }
 }
 
-/** gunzip / unzip / passthrough → raw subtitle bytes + entry name. All paths capped. */
-async function decompressAny(bytes) {
+/** gunzip / unzip / passthrough → raw subtitle bytes + entry name. All paths capped.
+ *  v5.2: `opts.want` ({season, episode}) drives episode-aware ZIP entry selection. */
+async function decompressAny(bytes, opts) {
+  const want = opts && opts.want;
   if (isGzip(bytes)) return { bytes: await gunzipCapped(bytes), name: '' };
   if (isZip(bytes)) {
-    const best = await unzipBest(bytes);
+    const best = await unzipBest(bytes, want);
     if (!best) throw new Error('no subtitle entry inside zip');
     return { bytes: best.bytes, name: best.name };
   }
@@ -911,7 +1031,7 @@ async function fetchUpstreamSub(url, opts) {
     } catch (e) { /* not a URL — assertSafeUpstreamUrl will reject it */ }
   }
   const got = await safeFetchBytes(url, { ...o, allowHttp });
-  const data = await decompressAny(got.bytes);
+  const data = await decompressAny(got.bytes, { want: { season: o.season, episode: o.episode } });
   const text = new TextDecoder('utf-8', { fatal: false }).decode(data.bytes);
   return toCleanSrt(text).text;
 }
@@ -964,7 +1084,8 @@ export {
   MAX_B64_CHARS, MAX_REDIRECTS, UPSTREAM_TIMEOUT_MS, CACHE_STORE_ORIGIN, DEFAULT_ALLOWED_HOSTS,
   SOURCE_TIMEOUT_MS, BROWSER_UA, TOKEN_RE, V5_TOKEN_RE, V5_TOKEN_PREFIX,
   hexOf, sha256Hex, isGzip, isZip, zipEntries, isSubtitleEntry, entryRank, pickBestEntry,
-  readStreamCapped, readResponseCapped, gunzipCapped, inflateEntry, unzipBest, toCleanSrt,
+  pickBestEntryFor, entryEpisodeEvidence,
+  readStreamCapped, readResponseCapped, gunzipCapped, inflateEntry, unzipBest, toCleanSrt, deleteStoredSrt,
   parseSrtCues, reassembleSrt, isPrivateHost, hostAllowed, assertSafeUpstreamUrl, safeFetchBytes,
   fetchPinnedPage, readPageText,
   hasStorage, cacheStore, publishSrt, isValidToken, getSrt, OS_UA, SUBDL_UA,

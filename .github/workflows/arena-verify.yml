@@ -1,0 +1,694 @@
+name: arena-verify
+
+# Permanent gate for the AnantPlay Sinhala/Tamil Subtitle Bridge. Four
+# independent jobs — bridge tests, a real-browser dashboard pass, an Android
+# build (unpatched + patched with pr-patch/01-06) and a KVM emulator scenario
+# run — because a green unit test proves only what its assertions check.
+#
+# No secrets are used anywhere. Actions-hosted runners only.
+on:
+  push:
+    branches:
+      - 'arena/**'
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arena-verify-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  # wrangler must never phone home with telemetry from CI
+  WRANGLER_SEND_METRICS: 'false'
+  # The reference app HEAD this branch was verified against. Recorded so the
+  # build job proves it patched the SAME upstream commit the patches target.
+  ANANTPLAY_HEAD: '59db90f'
+
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # 1. Node + Python suites, syntax, wrangler dry-run, secret scan
+  # ───────────────────────────────────────────────────────────────────────────
+  bridge-tests:
+    name: bridge tests (node + python + dry-run + secret scan)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Syntax gates
+        run: npm run syntax
+
+      - name: Environment probe (recorded as evidence)
+        run: |
+          {
+            echo "node: $(node --version)  npm: $(npm --version)"
+            echo "python: $(python3 --version)"
+            echo "os: $(uname -a)"
+            echo "locale: LANG=$LANG LC_ALL=$LC_ALL"
+            echo "tz: $(date +'%Z %z')  now: $(date -u +%FT%TZ)"
+            echo "cwd: $(pwd)"
+            echo "node_modules: $(ls node_modules | wc -l) entries"
+            node -e "console.log('icu:', process.config.variables.icu_small ? 'small' : 'full', '| locale:', Intl.DateTimeFormat().resolvedOptions().locale)"
+          } | tee env-probe.txt
+
+      - name: Node suite (node tests/run-all.js)
+        run: |
+          set +e
+          node tests/run-all.js 2>&1 | tee node-suite.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            # make the failing assertions readable through the API (the raw log
+            # blob host is not always reachable from a restricted client)
+            detail=$(grep -aE 'FAIL|CUTE|NO-SUMMARY|Error|throw|at file' node-suite.log | head -12 | tr '\n' '|' | cut -c1-1400)
+            echo "::error title=node-suite::${detail:-no detail captured (see the uploaded artifact)}";
+            exit "$rc"
+          fi
+
+      - name: Python suite (real-HTTP local server + CI-workflow validation)
+        run: |
+          python3 -m pip install --quiet pyyaml
+          python3 -m unittest discover -s tests -p '*_test.py' -v
+
+      - name: Secret scan (no AIza…/gsk_… literals, no key assignments)
+        run: |
+          set -e
+          if grep -rInE 'AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}' \
+               --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.wrangler . ; then
+            echo "::error title=secret-leak::a raw provider key literal is tracked"
+            exit 1
+          fi
+          if grep -nE '^[^#]*_KEY(_HEAD|_TAIL)?[[:space:]]*=[[:space:]]*"[^"]{8,}"' wrangler.toml ; then
+            echo "::error title=secret-leak::an uncommented *_KEY literal is tracked in wrangler.toml"
+            exit 1
+          fi
+          echo "OK — no key literals, no wrangler key assignments"
+
+      - name: Only tests/fixtures/pack.zip is tracked
+        run: |
+          extra=$(git ls-files '*.zip' | grep -v '^tests/fixtures/' || true)
+          if [ -n "$extra" ]; then
+            echo "::error title=archive-left::unexpected tracked archives: $extra"
+            exit 1
+          fi
+          test -f tests/fixtures/pack.zip
+          echo "OK — only the synthetic fixture archive is tracked"
+
+      - name: No generated artifacts tracked
+        run: |
+          bad=$(git ls-files | grep -E '__pycache__|\.pyc$|(^|/)subs/|\.wrangler/' || true)
+          if [ -n "$bad" ]; then
+            echo "::error title=generated-artifact::generated files are tracked: $bad"
+            exit 1
+          fi
+          echo "OK — no __pycache__/.pyc/subs/.wrangler tracked"
+
+      - name: Wrangler deploy dry-run (never a real deploy)
+        run: |
+          set +e
+          { ./node_modules/.bin/wrangler --version; ./node_modules/.bin/wrangler deploy --dry-run; } 2>&1 | tee wrangler-dry-run.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=wrangler-dry-run-failed::$(tail -c 2500 wrangler-dry-run.log | tr '\n' '|')"
+            exit "$rc"
+          fi
+
+      # The labs boot the REAL workerd locally and point every provider at a
+      # loopback mock. They are offline-safe, so they are a hard gate here.
+      - name: Lab — v4 zero-429
+        run: |
+          set +e
+          node lab/verify_worker_v4_e2e.mjs 2>&1 | tee lab-v4.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            detail=$(grep -aE 'FAIL|CRASHED|Error' lab-v4.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=lab-v4::${detail:-no detail captured (see the uploaded artifact)}"
+            exit "$rc"
+          fi
+
+      - name: Lab — v4.1 multi-language + translate-pa
+        run: |
+          set +e
+          node lab/verify_worker_v41_e2e.mjs 2>&1 | tee lab-v41.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            detail=$(grep -aE 'FAIL|CRASHED|Error' lab-v41.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=lab-v41::${detail:-no detail captured (see the uploaded artifact)}"
+            exit "$rc"
+          fi
+
+      - name: Lab — v5 one-URL contract
+        run: |
+          set +e
+          node lab/verify_worker_v5_e2e.mjs 2>&1 | tee lab-v5.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            detail=$(grep -aE 'FAIL|CRASHED|Error' lab-v5.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=lab-v5::${detail:-no detail captured (see the uploaded artifact)}"
+            exit "$rc"
+          fi
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bridge-tests-logs
+          path: |
+            wrangler-dry-run.log
+            env-probe.txt
+            node-suite.log
+            lab-v4.log
+            lab-v41.log
+            lab-v5.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2. Real browser against the real Worker (desktop + mobile viewports)
+  # ───────────────────────────────────────────────────────────────────────────
+  browser:
+    name: browser (chromium · desktop + mobile · HTTP contract)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    needs: bridge-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Install Playwright Chromium
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1.49.1
+          npx playwright install --with-deps chromium
+
+      # Boot the REAL worker (workerd, local mode, simulated KV) and serve the
+      # dashboard from it, exactly like production — no static file server.
+      - name: Start worker
+        run: |
+          # The browser pass probes /api/troubleshoot on both viewports plus the
+          # HTTP contract; the production default (12/hour) is deliberately low
+          # for a real household, so the CI run raises ONLY the rate buckets.
+          nohup ./node_modules/.bin/wrangler dev --port 8787 --ip 0.0.0.0 --local \
+            --var RATE_TROUBLESHOOT_PER_HOUR:500 --var RATE_PROBE_PER_HOUR:500 \
+            --var RATE_SEARCH_PER_HOUR:500 --var RATE_JOBSTART_PER_HOUR:500 \
+            --var RATE_HUMANTOKEN_PER_HOUR:500 --var RATE_PUBLISH_PER_HOUR:500 \
+            > wrangler-dev.log 2>&1 &
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:8787/health > /dev/null 2>&1; then
+              echo "worker up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error title=worker-boot::wrangler dev never answered /health"
+          tail -50 wrangler-dev.log
+          exit 1
+
+      - name: Browser pass (clicks, tabs, troubleshoot, console errors)
+        env:
+          BASE: http://127.0.0.1:8787
+          # ubuntu-latest ships Noto Sans Sinhala/Tamil, so glyph coverage is a
+          # hard gate here (it is only reported, not asserted, on hosts without).
+          FONT_REQUIRED: '1'
+        run: node tests/browser/arena_browser_pass.mjs
+
+      - name: HTTP contract checks
+        env:
+          BASE: http://127.0.0.1:8787
+        run: node tests/browser/http_contract.mjs
+
+      - name: Upload screenshots + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-artifacts
+          path: |
+            artifacts/screenshots/
+            wrangler-dev.log
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 3. Android build: unpatched, then pr-patch/01-06 stacked
+  # ───────────────────────────────────────────────────────────────────────────
+  android-build:
+    name: android build (unpatched + patched)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    needs: bridge-tests
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      JAVA_HOME: /usr/lib/jvm/temurin-17-jdk-amd64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions (recorded as evidence)
+        run: |
+          (
+            echo "java: $(java -version 2>&1 | head -1)"
+            echo "ANDROID_HOME: $ANDROID_HOME"
+            ls "$ANDROID_HOME/build-tools" | sort -V | tail -1
+            ls "$ANDROID_HOME/platforms" | sort -V | tail -3
+          ) | tee toolchain.txt
+
+      - name: Clone AnantPlay/android at the recorded HEAD
+        run: |
+          git clone --quiet https://github.com/AnantPlay/android.git "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          git checkout --quiet "$ANANTPLAY_HEAD"
+          echo "cloned HEAD: $(git rev-parse HEAD)" | tee -a "$GITHUB_WORKSPACE/toolchain.txt"
+
+      # The ad blocklist is not in their repo. Pin an empty file: it removes a
+      # network dependency from the gate and changes nothing that pr-patch owns.
+      - name: Seed non-repo assets
+        run: |
+          mkdir -p "$RUNNER_TEMP/app/assets"
+          : > "$RUNNER_TEMP/app/assets/blocklist.txt"
+
+      - name: Build UNPATCHED APK (baseline — must succeed)
+        env:
+          TEST_EXPORT: '1'
+          VERSION_CODE: '22800'
+          VERSION_NAME: '2.28.0-unpatched'
+        run: |
+          cd "$RUNNER_TEMP/app"
+          # warp/build.sh needs Go + NDK; the helper is optional (Warp.start()
+          # catches the missing library), so an empty jni/ keeps the build plain.
+          mkdir -p jni/arm64-v8a jni/armeabi-v7a
+          sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-unpatched.log"
+          ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-unpatched.log"
+          # keep the baseline under a distinct name: build.sh does not stamp
+          # VERSION_NAME into the TEST_EXPORT names, so the two builds would
+          # otherwise overwrite each other.
+          mkdir -p "$RUNNER_TEMP/baseline"
+          cp ./*.apk "$RUNNER_TEMP/baseline/"
+
+      - name: Apply pr-patch/01-06 stacked
+        run: |
+          cd "$RUNNER_TEMP/app"
+          for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch; do
+            echo "=== $(basename "$p") ==="
+            git apply --check "$p"
+            git apply "$p"
+            echo "applied $(basename "$p")"
+          done | tee "$GITHUB_WORKSPACE/patch-apply.log"
+          git status --short | tee -a "$GITHUB_WORKSPACE/patch-apply.log"
+
+      - name: Build PATCHED APK (must succeed)
+        env:
+          TEST_EXPORT: '1'
+          # build.sh honours VERSION_CODE but NOT VERSION_NAME for its
+          # TEST_EXPORT file names, so the code is the only reliable marker
+          # that this APK came from the PATCHED tree.
+          VERSION_CODE: '22801'
+          VERSION_NAME: '2.28.0-patched'
+        run: |
+          cd "$RUNNER_TEMP/app"
+          sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-patched.log"
+          ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+          # Upstream's build.sh honours neither VERSION_NAME nor VERSION_CODE in
+          # its TEST_EXPORT output, so the APK cannot self-describe as patched.
+          # Identity is therefore established by CONTENT: hash the artifact this
+          # patched build just produced. The emulator job must install a file
+          # with exactly this sha256.
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          {
+            echo "patched_sha256=$(sha256sum AnantPlay-Android-test.apk | cut -d' ' -f1)"
+            echo "patched_size=$(stat -c%s AnantPlay-Android-test.apk)"
+            echo "patched_badging=$($BT/aapt2 dump badging AnantPlay-Android-test.apk | head -1)"
+          } | tee "$GITHUB_WORKSPACE/patched-apk.sha256"
+          # and the baseline, for contrast
+          sha256sum "$RUNNER_TEMP/baseline/AnantPlay-Android-test.apk" \
+            | sed 's/^/baseline_sha256=/' | tee -a "$GITHUB_WORKSPACE/patched-apk.sha256"
+      - name: Probe how build.sh honours VERSION_NAME
+        run: |
+          cd "$RUNNER_TEMP/app"
+          echo "--- build.sh VERSION handling"
+          grep -n 'VERSION_NAME\|VERSION=' build.sh | head -6
+          echo "--- aapt2 used during the build"
+          ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1
+
+      - name: Verify both APKs
+        run: |
+          set -e
+          cd "$RUNNER_TEMP/app"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          for f in AnantPlay-Android-test.apk AnantPlay-TV-test.apk; do
+            test -s "$f" || { echo "::error title=apk-missing::$f was not produced"; exit 1; }
+            "$BT/aapt2" dump badging "$f" | head -3 | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+          done
+          # The patched classes must actually contain the new year-aware call.
+          unzip -p AnantPlay-Android-test.apk classes.dex > "$RUNNER_TEMP/c.dex"
+          strings "$RUNNER_TEMP/c.dex" | grep -c 'imdbFor' | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+
+      - name: Stage the APKs (deterministic artifact layout, proven contents)
+        if: always()
+        run: |
+          mkdir -p apk
+          cp "$RUNNER_TEMP"/app/*.apk apk/ 2>/dev/null || true
+          # the stamped patched build is the ONLY one the emulator may install
+          cp "$RUNNER_TEMP"/baseline/*.apk apk/baseline- 2>/dev/null || true
+          for f in "$RUNNER_TEMP"/baseline/*.apk; do [ -f "$f" ] && cp "$f" "apk/baseline-$(basename "$f")"; done
+          # name the PATCHED artifact distinctly (bytes untouched)
+          if [ -f apk/AnantPlay-Android-test.apk ]; then
+            cp apk/AnantPlay-Android-test.apk apk/AnantPlay-Android-PATCHED.apk
+          fi
+          cp patched-apk.sha256 apk/ 2>/dev/null || true
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          [ -x "$BT/aapt2" ] || BT=$(dirname "$(find "$ANDROID_HOME" -name aapt2 -type f 2>/dev/null | sort -V | tail -1)")
+          echo "build-tools: $BT"
+          {
+            echo "=== build-tools: $BT"
+            echo "=== what is being published"
+            ls -la apk/
+            echo "=== sha256"
+            sha256sum apk/*.apk 2>/dev/null || true
+            echo "=== badging per file (version code is what proves PATCHED)"
+            for f in apk/*.apk; do
+              echo "--- FILE:$f"
+              "$BT/aapt2" dump badging "$f" 2>/dev/null | head -1
+            done
+          } | tee apk-manifest.txt
+          # HARD GATE: the published test APK must be the patched build
+          # HARD GATE: the published test APK must come from the patched build
+          # (versionCode 22801). versionName is NOT usable — build.sh ignores it
+          # for these output names.
+          # HARD GATE: the APK published for the emulator must be byte-identical
+          # to the one the PATCHED build produced (version fields are unusable:
+          # upstream's build.sh ignores VERSION_NAME/VERSION_CODE here).
+          want=$(grep '^patched_sha256=' patched-apk.sha256 | cut -d= -f2)
+          got=$(sha256sum apk/AnantPlay-Android-PATCHED.apk 2>/dev/null | cut -d' ' -f1)
+          echo "patched wanted=$want"
+          echo "patched staged=$got"
+          if [ -z "$want" ] || [ "$want" != "$got" ]; then
+            echo "::error title=apk-not-patched::staged APK sha256=$got does not match the patched build sha256=$want"
+            exit 1
+          fi
+
+      - name: Upload APKs + logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-build-artifacts
+          path: |
+            toolchain.txt
+            build-unpatched.log
+            build-patched.log
+            patch-apply.log
+            apk-manifest.txt
+            patched-apk.sha256
+            patched-proof.log
+            apk/*.apk
+            apk/*.sha256
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 4. Emulator: install the PATCHED APK, drive it against a local bridge
+  # ───────────────────────────────────────────────────────────────────────────
+  android-emulator:
+    name: android emulator (KVM · patched APK · bridge scenarios)
+    runs-on: ubuntu-latest
+    timeout-minutes: 50
+    needs: android-build
+    env:
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      JAVA_HOME: /usr/lib/jvm/temurin-17-jdk-amd64
+      # One pinned AVD home: avdmanager and the emulator resolve AVDs through
+      # $ANDROID_AVD_HOME first, and the step shells differ (HOME was set but the
+      # emulator looked at $HOME/.android/avd and found nothing — "Unknown AVD
+      # name [ci33]"). Pinning removes the ambiguity entirely.
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android-avd
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Enable KVM
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          ls -la /dev/kvm
+
+      - name: Download the patched APK
+        uses: actions/download-artifact@v4
+        with:
+          name: android-build-artifacts
+          path: artifacts/android
+
+      - name: Start the bridge (local server) reachable from the emulator
+        run: |
+          nohup python3 local-server/server.py --host 0.0.0.0 --port 8765 > bridge.log 2>&1 &
+          for i in $(seq 1 40); do
+            if curl -fsS http://127.0.0.1:8765/health > /dev/null 2>&1; then
+              echo "bridge up after ${i}s"; exit 0
+            fi
+            sleep 1
+          done
+          echo "::error title=bridge-boot::local server never answered /health"
+          tail -40 bridge.log
+          exit 1
+
+      # A third-party action hides its failure inside its own log (we saw a bare
+      # exit code 2 with no output). Driving the SDK directly keeps every step
+      # attributable, and each failure is re-emitted as an API-readable
+      # annotation because raw logs are not always retrievable.
+      - name: Create the AVD (use an installed image, else install one)
+        shell: bash
+        run: |
+          # Everything is written to a log AND summarised as an annotation on any
+          # failure, because raw step logs are not always retrievable here.
+          LOG=avd-setup.log
+          : > "$LOG"
+          report() {
+            echo "::error title=avd-setup::$(tail -12 "$LOG" 2>/dev/null | tr '\n' '|' | cut -c1-1200)"
+          }
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "step failed rc=$rc (line $LINENO)"; report; fi' EXIT
+          set -x
+
+          # The SDK tools are not always on PATH: resolve them explicitly.
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          BIN=""
+          for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin "$SDKROOT/tools/bin"; do
+            if [ -x "$d/sdkmanager" ] || [ -x "$d/avdmanager" ]; then BIN="$d"; break; fi
+          done
+          export PATH="$BIN:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"
+          {
+            echo "SDKROOT=$SDKROOT"; echo "BIN=$BIN"
+            echo "sdkmanager=$(command -v sdkmanager || echo MISSING)"
+            echo "avdmanager=$(command -v avdmanager || echo MISSING)"
+            echo "emulator=$(command -v emulator || echo MISSING)"
+            echo "adb=$(command -v adb || echo MISSING)"
+            echo "--- images before:"; find "$SDKROOT/system-images" -maxdepth 3 -mindepth 3 -type d 2>/dev/null || true
+          } >> "$LOG" 2>&1
+          cat "$LOG"
+          command -v avdmanager > /dev/null || { echo "avdmanager MISSING under $SDKROOT" >> "$LOG"; exit 1; }
+
+          pick=""
+          for api in 34 33 35 32 31 30; do
+            for tag in google_apis default; do
+              if [ -d "$SDKROOT/system-images/android-$api/$tag/x86_64" ] && [ -z "$pick" ]; then
+                pick="system-images;android-$api;$tag;x86_64"
+              fi
+            done
+          done
+          if [ -z "$pick" ]; then
+            echo "installing an image (none preinstalled)" >> "$LOG"
+            yes 2>/dev/null | sdkmanager --licenses >> "$LOG" 2>&1 || true
+            sdkmanager "system-images;android-33;google_apis;x86_64" >> "$LOG" 2>&1 || true
+            [ -d "$SDKROOT/system-images/android-33/google_apis/x86_64" ] && pick="system-images;android-33;google_apis;x86_64"
+          fi
+          [ -n "$pick" ] || { echo "no usable x86_64 system image" >> "$LOG"; exit 1; }
+          echo "PICKED $pick" >> "$LOG"
+
+          mkdir -p "$ANDROID_AVD_HOME"
+          echo no | avdmanager create avd -n ci33 -k "$pick" -d pixel_5 --force >> "$LOG" 2>&1 || exit 1
+          # prove the AVD is where the emulator will look
+          ls -la "$ANDROID_AVD_HOME" >> "$LOG" 2>&1 || true
+          [ -f "$ANDROID_AVD_HOME/ci33.ini" ] || cp "$HOME/.android/avd/ci33.ini" "$ANDROID_AVD_HOME/" 2>/dev/null || true
+          [ -f "$ANDROID_AVD_HOME/ci33.ini" ] || { echo "ci33.ini missing from $ANDROID_AVD_HOME" >> "$LOG"; find "$HOME/.android" -name 'ci33*' >> "$LOG" 2>&1; exit 1; }
+          echo "AVD ci33 ready at $ANDROID_AVD_HOME" >> "$LOG"
+          tail -6 "$LOG"
+
+      - name: Boot the emulator (KVM) and wait for sys.boot_completed
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
+            [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
+          done
+          fail() {
+            echo "--- adb devices"; adb devices -l || true
+            echo "--- emulator processes"; ps aux | grep '[q]emu-system' | head -3 || true
+            echo "--- emulator.log (tail)"; tail -60 emulator.log 2>/dev/null || echo "(no emulator.log)"
+            # The emulator's OWN error must travel in the annotation: the raw
+            # step log is not always retrievable from a restricted client.
+            detail=$(grep -aiE 'error|cannot|fail|denied|kvm|hax|permission|not found|missing' emulator.log 2>/dev/null | head -6 | tr '\n' '|' | cut -c1-1200)
+            echo "::error title=boot::$1 :: ${detail:-no emulator error lines captured}"
+            exit 1
+          }
+          echo "adb=$(command -v adb) emulator=$(command -v emulator)"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
+          ls -la "$ANDROID_AVD_HOME" || true
+          "$SDKROOT/emulator/emulator" -list-avds || true
+          "$SDKROOT/emulator/emulator" -list-avds | grep -qx ci33 || fail "the emulator does not see AVD ci33"
+          echo "KVM: $(ls -l /dev/kvm 2>&1)"
+          echo "accel: $("$SDKROOT/emulator/emulator" -accel-check 2>&1 | tail -3 || true)"
+
+          start_emu() { # $1 = accel mode
+            nohup "$SDKROOT/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
+              -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none \
+              -accel "$1" -port 5554 >> emulator.log 2>&1 &
+          }
+          wait_boot() { # bounded; returns 0 as soon as the framework is up
+            timeout 240 adb wait-for-device || return 1
+            for i in $(seq 1 180); do
+              if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+                echo "booted after ${i} polls"; return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          : > emulator.log
+          echo "--- attempt 1: hardware acceleration (KVM)"
+          start_emu on
+          if wait_boot; then booted=1; else
+            booted=0
+            echo "--- attempt 1 failed; emulator.log:"; tail -30 emulator.log
+            adb kill-server 2>/dev/null || true
+            pkill -f 'qemu-system' 2>/dev/null || true
+            sleep 3
+            echo "--- attempt 2: software acceleration (slow but needs no KVM)"
+            start_emu off
+            if wait_boot; then booted=1; else booted=0; fi
+          fi
+          [ "$booted" = "1" ] || fail "sys.boot_completed never became 1 (hardware AND software accel)"
+          adb shell input keyevent 82 || true
+          adb shell settings put global window_animation_scale 0 || true
+          adb shell settings put global transition_animation_scale 0 || true
+          echo "== devices"; adb devices -l
+
+      - name: Install the patched APK and run the bridge scenarios
+        shell: bash
+        run: |
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
+            if [ -d "$d" ]; then export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"; break; fi
+          done
+          LOG=emulator-scenarios.log
+          : > "$LOG"
+          guard() { # $1 = message, runs the tail through the annotation
+            echo "::error title=emulator-step::$1 :: $(tail -20 "$LOG" 2>/dev/null | tr '\n' '|' | cut -c1-1200)"
+          }
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then guard "step aborted rc=$rc at line $LINENO"; fi' EXIT
+          set -x
+
+          adb devices -l >> "$LOG" 2>&1 || true
+
+          # 1. locate the artifact the build job published
+          find artifacts -name '*.apk' >> "$LOG" 2>&1 || true
+          APK=$(find artifacts -name 'AnantPlay-Android-PATCHED.apk' | head -1)
+          if [ -z "$APK" ]; then APK=$(find artifacts -name '*.apk' ! -name 'baseline-*' | head -1); fi
+          if [ -z "$APK" ]; then guard "no .apk in the downloaded artifact"; exit 1; fi
+          echo "using APK: $APK" >> "$LOG"
+
+          # 2. content proof: the installed file must BE the patched build
+          HASHFILE=$(find artifacts -name 'patched-apk.sha256' | head -1)
+          echo "hashfile=${HASHFILE:-MISSING}" >> "$LOG"
+          WANT=""
+          if [ -n "$HASHFILE" ]; then WANT=$(grep -h '^patched_sha256=' "$HASHFILE" | cut -d= -f2); fi
+          GOT=$(sha256sum "$APK" | cut -d' ' -f1)
+          echo "wanted_patched_sha256=$WANT" >> "$LOG"
+          echo "installed_sha256=$GOT" >> "$LOG"
+          if [ -z "$WANT" ]; then guard "the build job did not publish patched-apk.sha256"; exit 1; fi
+          if [ "$WANT" != "$GOT" ]; then guard "APK is not the patched build ($GOT != $WANT)"; exit 1; fi
+
+          # 3. install
+          if ! adb install -r "$APK" >> "$LOG" 2>&1; then guard "adb install failed"; exit 1; fi
+          if ! adb shell pm list packages 2>/dev/null | grep -q weblock; then
+            guard "me.champdev.weblock is not installed"; exit 1
+          fi
+          adb shell dumpsys package me.champdev.weblock 2>/dev/null | grep -m1 version >> "$LOG" || true
+
+          # 4. scenarios
+          set +e
+          PATCHED_APK_SHA256="$WANT" INSTALLED_APK_SHA256="$GOT" BRIDGE_URL=http://10.0.2.2:8765 \
+            node tests/emulator/arena_emulator_scenarios.mjs >> "$LOG" 2>&1
+          rc=$?
+          set -e
+          cat "$LOG"
+          echo "scenario exit=$rc"
+          if [ "$rc" -ne 0 ]; then echo "::error title=emulator-scenarios::$(grep -aE 'FAIL|CRASHED|Error|\xe2\x9c\x97' "$LOG" | head -8 | tr '\n' '|' | cut -c1-1200)"; exit "$rc"; fi
+
+          summary=$(sed -n '/ARENA_EMULATOR_SUMMARY_BEGIN/,/ARENA_EMULATOR_SUMMARY_END/p' "$LOG" | grep -v ARENA_EMULATOR_SUMMARY | tr '\n' '|' | cut -c1-1200)
+          echo "::notice title=emulator-summary::${summary:-summary block missing}"
+          echo "::notice title=apk-proven-patched::sha256=$GOT matches the patched build"
+
+      - name: Emulator logs
+        if: always()
+        shell: bash
+        timeout-minutes: 5
+        run: |
+          SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          export PATH="$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"
+          # every adb call is bounded: `adb logcat -d` blocks forever when the
+          # device never registered, which previously left the job spinning.
+          adb devices -l > devices.txt 2>&1 || true
+          timeout 60 adb logcat -d > logcat-full.txt 2>&1 || echo "(logcat unavailable)" >> logcat-full.txt
+          timeout 60 adb exec-out screencap -p > final-screen.png 2>/dev/null || true
+          echo "--- devices"; cat devices.txt
+          echo "--- emulator.log tail"; tail -40 emulator.log 2>/dev/null || true
+          echo "--- logcat tail"; tail -40 logcat-full.txt 2>/dev/null || true
+          ls -la
+
+      - name: Upload emulator artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: emulator-artifacts
+          path: |
+            artifacts/emulator/
+            emulator-scenarios.log
+            emulator.log
+            avd-setup.log
+            logcat-full.txt
+            final-screen.png
+            bridge.log
+          if-no-files-found: warn
+          retention-days: 14
