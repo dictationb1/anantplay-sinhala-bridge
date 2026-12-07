@@ -101,7 +101,7 @@ async function main() {
   // ── 4. the APP fetches the bridge (10.0.2.2 reachability) ───────────────
   // Open the exact manifest URL in the app's own WebView: if the emulator can
   // reach the host bridge, the JSON paints. This is the app↔bridge wire.
-  adbShell(`am start -W -n ${PKG}/.WebActivity --es url "${BRIDGE}/manifest.json" --es site "bridge-test" --es siteUrl "${BRIDGE}");
+  adbShell(`am start -W -n ${PKG}/.WebActivity --es url "${BRIDGE}/manifest.json" --es site "bridge-test" --es siteUrl "${BRIDGE}"`);
   await sleep(6000);
   shot('03-manifest-in-app');
   const stillAlive = (() => { try { return adbShell(`pidof ${PKG}`).trim().length > 0; } catch (e) { return false; } })();
