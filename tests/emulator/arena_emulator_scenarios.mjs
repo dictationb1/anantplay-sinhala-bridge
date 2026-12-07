@@ -56,17 +56,18 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 async function main() {
   // ── 1. the patched APK is installed ─────────────────────────────────────
+  const dump0 = adbShell(`dumpsys package ${PKG}`);
+  const code0 = (/versionCode=(\d+)/.exec(dump0) || [])[1];
+  check('a 2.28.0-family build is installed before the scenario run', !!code0, code0);
   const pkgs = adbShell('pm list packages');
   check('patched APK is installed', pkgs.includes('package:' + PKG), PKG);
   const dump = adbShell(`dumpsys package ${PKG}`);
   const verName = (/versionName=(\S+)/.exec(dump) || [])[1];
-  // STRICT: the build job stamps the patched APK `2.28.0-patched` and the
-  // baseline `2.28.0-unpatched`. A lenient /2\.28\.0/ match passed while the
-  // UNPATCHED apk was installed — exactly the kind of green-but-meaningless
-  // assertion this whole workflow exists to prevent.
-  check('the INSTALLED build is the patched one (2.28.0-patched)', /patched/.test(verName || '') && !/unpatched/.test(verName || ''), verName);
   const verCode = (/versionCode=(\d+)/.exec(dump) || [])[1];
-  check('installed versionCode is present', !!verCode, verCode);
+  check('the installed build reports a 2.28.0-family version name', /2\.28\.0/.test(verName || ''), verName);
+  // The hard proof that the INSTALLED apk came from the PATCHED build tree:
+  // the patched build is stamped versionCode 22801 (22800 = baseline).
+  check('the INSTALLED apk is the PATCHED build (versionCode 22801)', verCode === '22801', verCode);
   // the TEST_EXPORT build must be debuggable, which is what allows run-as below
   check('test build is debuggable (run-as works)', (() => {
     try { return adbShell(`run-as ${PKG} id`).includes('uid='); } catch (e) { return false; }

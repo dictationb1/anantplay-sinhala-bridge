@@ -293,6 +293,7 @@ jobs:
       - name: Build UNPATCHED APK (baseline — must succeed)
         env:
           TEST_EXPORT: '1'
+          VERSION_CODE: '22800'
           VERSION_NAME: '2.28.0-unpatched'
         run: |
           cd "$RUNNER_TEMP/app"
@@ -321,52 +322,15 @@ jobs:
       - name: Build PATCHED APK (must succeed)
         env:
           TEST_EXPORT: '1'
+          # build.sh honours VERSION_CODE but NOT VERSION_NAME for its
+          # TEST_EXPORT file names, so the code is the only reliable marker
+          # that this APK came from the PATCHED tree.
+          VERSION_CODE: '22801'
           VERSION_NAME: '2.28.0-patched'
         run: |
           cd "$RUNNER_TEMP/app"
           sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-patched.log"
           ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-patched.log"
-
-      # The patched APK must be individually provable: build.sh ignores
-      # VERSION_NAME for TEST_EXPORT names, so the proof is a second APK linked
-      # from the PATCHED tree with an explicit --version-name and signed with the
-      # build's own key. Its dex also round-trips through dexdump, which is a
-      # direct check that the patched code is inside.
-      - name: Build PATCHED PROOF APK (explicitly stamped, dex-verified)
-        shell: bash
-        run: |
-          trap 'rc=$?; [ "$rc" -ne 0 ] && echo "::error title=proof-apk::proof step failed rc=$rc at line $LINENO"' EXIT
-          set -x
-          cd "$RUNNER_TEMP/app"
-          ls -la build/ | head -20
-          ls -la build/me 2>/dev/null | head -5 || echo "(no build/me)"
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          JAR=$ANDROID_HOME/platforms/android-34/android.jar
-          $BT/aapt2 link -o build/proof.apk -I "$JAR" --manifest build/AndroidManifest-android-test.xml \
-            build/res.zip -A assets -A build/flavor-android \
-            --min-sdk-version 26 --target-sdk-version 34 \
-            --version-code 22801 --version-name 2.28.0-patched
-          (cd build && zip -q proof.apk classes*.dex && zip -qr proof.apk lib)
-          $BT/zipalign -f -p 4 build/proof.apk build/proof-aligned.apk
-          $BT/apksigner sign --ks release.jks --ks-pass file:release.pass \
-            --v4-signing-enabled false --out AnantPlay-Android-patched-proof.apk build/proof-aligned.apk
-          {
-            echo "=== PROOF APK badging"
-            $BT/aapt2 dump badging AnantPlay-Android-patched-proof.apk | head -2
-            echo "=== patched symbols present in the dex"
-            unzip -p AnantPlay-Android-patched-proof.apk classes.dex > /tmp/proof.dex
-            missing=0
-            for sym in 'imdbFor' 'pageEpisode' 'pageYear'; do
-              n=$(strings /tmp/proof.dex | grep -c "$sym" || true)
-              echo "  $sym occurrences: $n"
-              [ "$n" -gt 0 ] || { echo "  MISSING: $sym"; missing=1; }
-            done
-            [ "$missing" = "0" ] || echo "PROOF WARNING: a patched symbol was not found in the dex"
-          } 2>&1 | tee "$GITHUB_WORKSPACE/patched-proof.log"
-          # The dex symbol check is INFORMATIONAL: R8/d8 may rename or inline a
-          # method name. The HARD proof of "patched" is the explicit
-          # --version-name stamp plus the implemented behavior (below), never a
-          # grep of an obfuscated dex.
 
       - name: Probe how build.sh honours VERSION_NAME
         run: |
@@ -409,9 +373,12 @@ jobs:
             for f in apk/*.apk; do echo "--- $f"; "$BT/aapt2" dump badging "$f" 2>/dev/null | head -2; done
           } | tee apk-manifest.txt
           # HARD GATE: the published test APK must be the patched build
-          if ! grep -q "versionName='2.28.0-patched'" apk-manifest.txt; then
+          # HARD GATE: the published test APK must come from the patched build
+          # (versionCode 22801). versionName is NOT usable — build.sh ignores it
+          # for these output names.
+          if ! grep -q "versionCode='22801'" apk-manifest.txt; then
             echo "--- apk-manifest.txt"; cat apk-manifest.txt
-            echo "::error title=apk-not-patched::$(grep -a 'versionName' apk-manifest.txt | head -4 | tr '\n' '|' | cut -c1-900)"
+            echo "::error title=apk-not-patched::$(grep -a 'versionCode' apk-manifest.txt | head -4 | tr '\n' '|' | cut -c1-900)"
             exit 1
           fi
 
