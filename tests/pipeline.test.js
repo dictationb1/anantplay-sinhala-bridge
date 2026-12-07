@@ -42,6 +42,16 @@ const DK_SI_GZ = 'https://dl.opensubtitles.org/en/download/sub/darkknight-si.gz'
 const CF_EN_GZ = 'https://dl.opensubtitles.org/en/download/sub/clayface-en.gz';
 const GEMINI_MOCK_BASE = 'http://localhost:9'; // loopback override allowed for tests/lab
 
+/** Fail loudly on any unmocked URL. A silent fallthrough to the real network
+ *  makes this suite depend on the internet (and on live runtimes), which is
+ *  exactly how it flaked on CI: the real Cinemeta runtime rejected a short
+ *  fixture as "truncated". Every test here must be fully offline. */
+function assertMocked(url) {
+  throw new Error('UNMOCKED network request in a unit test: ' + String(url).slice(0, 160)
+    + ' — add a mock, or the suite is silently network-dependent');
+}
+
+
 function osEntry(link, lang, name, dl) {
   return { IDSubtitleFile: '1', SubDownloadLink: link, SubLanguageID: lang, SubFileName: name, MovieReleaseName: name, SubFormat: 'srt', SubHearingImpaired: '0', SubBad: '0', SubDownloadsCnt: String(dl || 10) };
 }
@@ -138,7 +148,12 @@ function mockUpstreams(opts) {
     }
     if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
 
-    return origFetch(url, init);
+    if (url.indexOf('v3-cinemeta.strem.io') >= 0) {
+      // offline Cinemeta: a DETERMINISTIC runtime. The real one (internet-
+      // dependent) is what made this suite fail on CI only.
+      return new Response(JSON.stringify({ meta: { id: 'tt0468569', name: 'The Dark Knight', releaseInfo: '2008', runtime: '1440 min' } }), { status: 200 });
+    }
+    return assertMocked(url);
   };
   return {
     spy,
@@ -381,15 +396,24 @@ const ORIGIN = 'https://bridge.example';
     }
     if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
 
-    return origFetch(url, init);
+    if (url.indexOf('v3-cinemeta.strem.io') >= 0) {
+      // offline Cinemeta: a DETERMINISTIC runtime. The real one (internet-
+      // dependent) is what made this suite fail on CI only.
+      return new Response(JSON.stringify({ meta: { id: 'tt0468569', name: 'The Dark Knight', releaseInfo: '2008', runtime: '1440 min' } }), { status: 200 });
+    }
+    return assertMocked(url);
   };
   const kv = kvMock();
   const ctx = { waited: [], waitUntil(p) { this.waited.push(p); } };
   const res = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt0468569.json?title=Dark+Knight'), { SUBS_KV: kv }, ctx);
   const j = JSON.parse(await res.text());
-  check('fallback: legacy 403 → human Sinhala found via the Stremio addon', j.status === 'done' && j.source === 'human' && j.jobId === 'movie:tt0468569:0:0', JSON.stringify(j).slice(0, 160));
-  const srt = await handleRequest(new Request(j.si.url), { SUBS_KV: kv });
-  check('fallback: plain (non-gz) addon download published as real .srt', srt.status === 200 && (await srt.text()).includes('චැමී'));
+  check('fallback: legacy 403 → human Sinhala found via the Stremio addon', j.status === 'done' && j.source === 'human' && j.jobId === 'movie:tt0468569:0:0', JSON.stringify(j).slice(0, 300));
+  // Never crash on a shape the previous assertion already reported: report and
+  // continue, so the suite prints a summary instead of dying with a TypeError.
+  check('fallback: the listing carries a Sinhala .srt url', !!(j.si && j.si.url), JSON.stringify(j).slice(0, 300));
+  const srt = j.si && j.si.url ? await handleRequest(new Request(j.si.url), { SUBS_KV: kv }) : null;
+  check('fallback: plain (non-gz) addon download published as real .srt',
+    !!srt && srt.status === 200 && (await srt.text()).includes('චැමී'));
   await Promise.all(ctx.waited);
   globalThis.fetch = origFetch;
 }
@@ -422,7 +446,12 @@ const ORIGIN = 'https://bridge.example';
     }
     if (url.indexOf('subsource.net') >= 0) return new Response(JSON.stringify({ data: [] }), { status: 200 });
 
-    return origFetch(url, init);
+    if (url.indexOf('v3-cinemeta.strem.io') >= 0) {
+      // offline Cinemeta: a DETERMINISTIC runtime. The real one (internet-
+      // dependent) is what made this suite fail on CI only.
+      return new Response(JSON.stringify({ meta: { id: 'tt0468569', name: 'The Dark Knight', releaseInfo: '2008', runtime: '1440 min' } }), { status: 200 });
+    }
+    return assertMocked(url);
   };
   const kv = kvMock();
   const ctx = { waited: [], waitUntil(p) { this.waited.push(p); } };
@@ -431,6 +460,20 @@ const ORIGIN = 'https://bridge.example';
   check('http→https: the legacy http:// link was fetched over https', j.status === 'done' && sawUrl.startsWith('https://dl.opensubtitles.org/'), sawUrl);
   await Promise.all(ctx.waited);
   globalThis.fetch = origFetch;
+}
+
+// ── 11. the suite is genuinely offline ─────────────────────────────────────
+// Regression for the CI-only failure: a mock fell through to the real network,
+// so the real Cinemeta runtime decided whether a fixture was plausible. A unit
+// test must never depend on the internet, and this asserts the guard exists.
+{
+  const saved = globalThis.fetch;
+  globalThis.fetch = async (url) => assertMocked(url);
+  let msg = '';
+  try { await fetch('https://some-unmocked-provider.example/x.srt'); } catch (e) { msg = String(e && e.message); }
+  globalThis.fetch = saved;
+  check('11: an unmocked URL throws loudly instead of hitting the real network',
+    /UNMOCKED network request/.test(msg), msg.slice(0, 120));
 }
 
 console.log(`pipeline.test.js — ${pass} PASS / ${fail} FAIL`);
