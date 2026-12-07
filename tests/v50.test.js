@@ -37,7 +37,11 @@ const HUMAN_SI_SRT = Array.from({ length: 12 }, (_, i) =>
   `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i).padStart(2, '0')},900\nමිනිස් පේළිය ${i + 1}`).join('\n\n') + '\n';
 const EN_SRT = Array.from({ length: 40 }, (_, i) =>
   `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i).padStart(2, '0')},900\nEnglish line ${i + 1}`).join('\n\n') + '\n';
-const HI_SRT = EN_SRT.replace(/English/g, 'Hindi');   // a pivot-only movie: NO English anywhere
+// v5.2.1: the Hindi pivot fixture MUST carry real Devanagari — the pipeline's
+// base-language script check (Muse Blocker D) rejects romanized/English-labeled
+// "Hindi" files, which is exactly the behavior the fix enforces.
+const HI_SRT = Array.from({ length: 40 }, (_, i) =>
+  `${i + 1}\n00:00:${String(i).padStart(2, '0')},000 --> 00:00:${String(i).padStart(2, '0')},900\nहिन्दी पंक्ति ${i + 1}`).join('\n\n') + '\n';   // a pivot-only movie: NO English anywhere
 
 function mockV5(opts) {
   const o = opts || {};
@@ -287,10 +291,25 @@ test('tampered v5 human token → 400 blocked (private host / bad scheme / off-l
     'https://user:pass@dl.opensubtitles.org/x.gz',
     'https://dl.opensubtitles.org:8080/x.gz',
   ]) {
-    const tok = encodeV5Token({ k: 'h', u: evil, l: 'sin' });
+    const tok = encodeV5Token({ k: 'h', u: evil, l: 'sin', s: 0, e: 0, v: 52 });
     const res = await handleRequest(new Request(ORIGIN + '/sub/' + tok + '.srt'), { SUBS_KV: kv });
     assert.ok(res.status === 400 || res.status === 502, evil + ' → ' + res.status);
     if (res.status === 502) assert.ok(/blocked|refused|not allow/i.test(await res.text()), '502 only from a REAL blocked upstream fetch');
+  }
+});
+
+test('pre-schema human tokens are REFUSED at decode (never fetched, never served)', async () => {
+  const kv = kvMock();
+  for (const payload of [
+    { k: 'h', u: 'http://127.0.0.1/x.srt', l: 'sin' },                       // no v at all
+    { k: 'h', u: 'https://evil.example/x.srt', l: 'sin', v: 51 },            // old schema
+    { k: 'h', u: 'https://dl.opensubtitles.org/x.gz', l: 'sin', v: 4 },      // v4-era
+  ]) {
+    const tok = encodeV5Token(payload);
+    const res = await handleRequest(new Request(ORIGIN + '/sub/' + tok + '.srt'), { SUBS_KV: kv });
+    assert.ok(res.status === 404 || res.status === 400, JSON.stringify(payload) + ' → ' + res.status);
+    const body = await res.text();
+    assert.ok(/unknown|invalid|token|expired|not found/i.test(body), 'honest refusal: ' + body.slice(0, 60));
   }
 });
 

@@ -395,10 +395,41 @@ function applyTimingCorrection(cues, correction) {
   return out;
 }
 
+/**
+ * v5.2.1: two-profile base-choice decision (the REAL production shape — the
+ * pipeline compares exactly a primary base and one downloaded reference).
+ * A pure 2-element medoid can never reject the primary (both are centroids of
+ * their own single-member cluster) — the v5.2 claim that consensus rejects an
+ * outlier base was mathematically impossible at n=2. This helper makes the
+ * decision REAL: plausibility beats distance, and a merely-different-but-
+ * plausible primary is kept (never switched without cause).
+ */
+function consensusBaseChoice(primaryCues, refCues, runtimeMs) {
+  const sA = cueStats(primaryCues), sB = cueStats(refCues);
+  const pA = timingPlausibility(sA, runtimeMs), pB = timingPlausibility(sB, runtimeMs);
+  if (!pA.ok && pB.ok) {
+    return { usePrimary: false, reason: 'primary implausible (' + pA.reasons[0] + '), reference plausible' };
+  }
+  if (pA.ok && !pB.ok) {
+    return { usePrimary: true, reason: 'primary plausible, reference implausible (' + pB.reasons[0] + ')' };
+  }
+  if (!pA.ok && !pB.ok) {
+    return { usePrimary: true, reason: 'both implausible — keeping primary (translation of a wrong base is still refused downstream)' };
+  }
+  // both plausible: keep the primary unless it is a clear density/coverage
+  // outlier against the reference (a truncated-but-not-too-truncated file)
+  const drift = Math.abs(sA.densityPerMin - sB.densityPerMin) / Math.max(sA.densityPerMin, sB.densityPerMin, 0.01);
+  const cover = Math.abs(sA.lastMs - sB.lastMs) / Math.max(sA.lastMs, sB.lastMs, 1);
+  if (drift > 0.35 && cover > 0.15) {
+    return { usePrimary: false, reason: 'primary cue density/coverage diverges from the reference (drift ' + (drift * 100).toFixed(0) + '%, cover ' + (cover * 100).toFixed(0) + '%)' };
+  }
+  return { usePrimary: true, reason: 'both plausible; primary kept (2-profile consensus, no medoid fiction)' };
+}
+
 export {
   tsMsOf, cueStats, runtimeMinutesOf, timingPlausibility,
   onsetProfile, xcorrBest,
-  estimateTimingCorrection, timingConsensus,
+  estimateTimingCorrection, timingConsensus, consensusBaseChoice,
   applyTimingCorrection, msToTs,
   ALIGN_RATES, ALIGN_MIN_CUES,
 };

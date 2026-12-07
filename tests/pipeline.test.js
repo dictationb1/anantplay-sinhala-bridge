@@ -24,8 +24,15 @@ function kvMock() {
 
 // ── fixtures ──────────────────────────────────────────────────────────────────
 // A human Sinhala track (Dark Knight / ChameE shape) with 10 cues
-const DK_SI_SRT = Array.from({ length: 10 }, (_, i) =>
-  `${i + 1}\n00:0${i}:01,000 --> 00:0${i}:04,000\nචැමී පේළිය ${i + 1}\n`).join('\n') + '\n';
+// v5.2.1: a REALISTIC shape — 40 cues over ~12 min (3.4 cues/min). The old
+// 10-cue/9-min stub (1.1/min) is forced/SDH density and the strict timing
+// plausibility gate (Muse Blocker E: never publish an implausible file, not
+// even as the last candidate) correctly rejects it.
+const DK_SI_SRT = Array.from({ length: 40 }, (_, i) => {
+  const start = 1 + i * 18;
+  const fmt = (x) => `00:${String(Math.floor(x / 60)).padStart(2, '0')}:${String(x % 60).padStart(2, '0')},000`;
+  return `${i + 1}\n${fmt(start)} --> ${fmt(start + 3)}\nචැමී පේළිය ${i + 1}\n`;
+}).join('\n') + '\n';
 // An English-only track (Clayface / OnlyFlix shape) with 100 cues, multi-line + speaker dashes
 const CF_EN_SRT = Array.from({ length: 100 }, (_, i) =>
   `${i + 1}\n00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')},500 --> 00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')},900\n`
@@ -196,7 +203,7 @@ const ORIGIN = 'https://bridge.example';
 
   const paired = await handleRequest(new Request(ORIGIN + j.paired), { SUBS_KV: kv });
   const pj = JSON.parse(await paired.text());
-  check('dark knight: /api/paired → 200 with 10 cues', paired.status === 200 && pj.ok === true && pj.cues.length === 10, paired.status);
+  check('dark knight: /api/paired → 200 with 40 cues', paired.status === 200 && pj.ok === true && pj.cues.length === 40, paired.status);
   check('dark knight: paired cue timing parsed to ms', pj.cues[0].t0 === 1000 && pj.cues[0].t1 === 4000, JSON.stringify(pj.cues[0]));
   check('dark knight: paired enf flattened', pj.cues[0].enf === 'චැමී පේළිය 1', pj.cues[0].enf);
 
@@ -345,8 +352,11 @@ const ORIGIN = 'https://bridge.example';
 // ── 9. legacy OpenSubtitles 403 → Stremio addon fallback (AnantPlay parity) ─
 {
   const origFetch = globalThis.fetch;
-  const DK_SI_SRT = Array.from({ length: 10 }, (_, i) =>
-    `${i + 1}\n00:0${i}:01,000 --> 00:0${i}:04,000\nචැමී පේළිය ${i + 1}\n`).join('\n') + '\n';
+  const DK_SI_SRT = Array.from({ length: 40 }, (_, i) => {
+    const start = 1 + i * 18;
+    const fmt = (x) => `00:${String(Math.floor(x / 60)).padStart(2, '0')}:${String(x % 60).padStart(2, '0')},000`;
+    return `${i + 1}\n${fmt(start)} --> ${fmt(start + 3)}\nචැමී පේළිය ${i + 1}\n`;
+  }).join('\n') + '\n';
   globalThis.fetch = async (url, init) => {
     url = String(url);
     if (url.indexOf('rest.opensubtitles.org') >= 0) {
@@ -395,7 +405,11 @@ const ORIGIN = 'https://bridge.example';
     }
     if (url.indexOf('dl.opensubtitles.org') >= 0) {
       sawUrl = url;
-      const srt = Array.from({ length: 10 }, (_, i) => `${i + 1}\n00:0${i}:01,000 --> 00:0${i}:04,000\nසිංහල ${i + 1}\n`).join('\n') + '\n';
+      const srt = Array.from({ length: 40 }, (_, i) => {
+        const start = 1 + i * 18;
+        const fmt = (x) => `00:${String(Math.floor(x / 60)).padStart(2, '0')}:${String(x % 60).padStart(2, '0')},000`;
+        return `${i + 1}\n${fmt(start)} --> ${fmt(start + 3)}\nසිංහල ${i + 1}\n`;
+      }).join('\n') + '\n';
       return new Response(gzipSync(Buffer.from(srt, 'utf8')), { status: 200 });
     }
     if (url.indexOf('opensubtitles-v3.strem.io') >= 0 || url.indexOf('subdl') >= 0) return new Response(JSON.stringify({ subtitles: [] }), { status: 200 });

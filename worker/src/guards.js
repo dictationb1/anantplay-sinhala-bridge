@@ -44,6 +44,9 @@ const DEFAULT_LIMITS = {
   troubleshoot: 12,
   probe: 12,
   jobstart: 240,
+  // v5.2.1 (Muse Blocker H): the previously-unguarded work entry points
+  search: 60,      // /api/search (it fans out to the whole source fleet)
+  humantoken: 120, // /sub/<human-token> upstream fetches (token-farm magnet)
 };
 
 const ENV_NAMES = {
@@ -54,6 +57,8 @@ const ENV_NAMES = {
   troubleshoot: 'RATE_TROUBLESHOOT_PER_HOUR',
   probe: 'RATE_PROBE_PER_HOUR',
   jobstart: 'RATE_JOBSTART_PER_HOUR',
+  search: 'RATE_SEARCH_PER_HOUR',
+  humantoken: 'RATE_HUMANTOKEN_PER_HOUR',
 };
 
 function limitOf(env, bucket) {
@@ -69,6 +74,13 @@ function hourKey(bucket, now) {
   const d = new Date(now || Date.now());
   const hh = String(d.getUTCHours()).padStart(2, '0');
   return 'guard:' + bucket + ':' + d.toISOString().slice(0, 10) + 'T' + hh;
+}
+
+/** Seconds until the current UTC bucket hour rolls over (for Retry-After). */
+function retryAfterSec(now) {
+  const d = new Date(now || Date.now());
+  const end = Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours() + 1);
+  return Math.max(60, Math.ceil((end - d.getTime()) / 1000));
 }
 
 /** Does this request carry the owner's admin secret (when one is configured)? */
@@ -102,21 +114,34 @@ async function rateLimit(env, request, bucket, now) {
     if (count > limit) {
       // do NOT increment further — the bucket is full
       try { recordEvent('guard', bucket, 'limited', 429, 0, 'hourly budget exhausted'); } catch (e) { /* diag only */ }
-      return { ok: false, remaining: 0, limit };
+      return { ok: false, remaining: 0, limit, retryAfterSec: retryAfterSec(now) };
     }
     if (env && env.SUBS_KV) {
       await env.SUBS_KV.put(key, String(count), { expirationTtl: 7200 }).catch(() => {});
     } else {
       memCounters.set(key, String(count));
     }
-    return { ok: true, remaining: Math.max(0, limit - count), limit };
+    return { ok: true, remaining: Math.max(0, limit - count), limit, retryAfterSec: retryAfterSec(now) };
   } catch (e) {
-    return { ok: true, remaining: null, limit: null, error: true }; // fail open — availability first
+    // v5.2.1 (Muse Blocker H): FAIL-CLOSED. A broken counter must not become a
+    // bypass — the request is throttled for one bucket hour and the diag ring
+    // records why (availability of paid upstreams > availability of extras).
+    try { recordEvent('guard', bucket, 'counter-error', 429, 0, 'counter unavailable — fail-closed'); } catch (e2) { /* diag only */ }
+    return { ok: false, remaining: 0, limit: null, retryAfterSec: retryAfterSec(), error: true };
   }
 }
 
-/** The guard configuration for /api/status (booleans + defaults — never values). */
-function guardStatus(env) {
+/**
+ * The guard configuration for /api/status (booleans + defaults — never values).
+ * v5.2.1 (Muse Blocker H): the detailed configuration is ADMIN-ONLY — a public
+ * status response must not enumerate guard buckets, env var names and limits
+ * for a potential abuser. Without a valid X-Admin-Secret only a redacted
+ * "guards active" answer is returned.
+ */
+function guardStatus(env, request) {
+  if (!hasAdminSecret(env, request)) {
+    return { guards: 'active', note: 'configuration details require X-Admin-Secret' };
+  }
   return {
     adminSecretConfigured: !!String((env && env.ADMIN_SECRET) || '').trim(),
     buckets: Object.fromEntries(Object.keys(DEFAULT_LIMITS).map((b) => [b, {

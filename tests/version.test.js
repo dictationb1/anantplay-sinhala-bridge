@@ -217,11 +217,19 @@ test('/api/troubleshoot: the rate guard trips after the hourly budget', async ()
 
 test('guard defaults apply when env vars are unset (0 only when explicitly set)', async () => {
   const { guardStatus } = await import('../worker/src/guards.js');
-  const g = guardStatus({});                       // nothing configured
+  // v5.2.1 (Muse Blocker H): guard configuration details are ADMIN-ONLY —
+  // the public shape carries no bucket/env-name/limit enumeration at all.
+  const pub = guardStatus({ ADMIN_SECRET: 'sekrit' }, { headers: new Headers({}) });
+  check('public guardStatus is redacted (no buckets)', pub.buckets === undefined && pub.guards === 'active', JSON.stringify(pub));
+  const pub2 = guardStatus({}); // no ADMIN_SECRET configured at all → still redacted
+  check('guardStatus redacted without any admin secret', pub2.buckets === undefined, JSON.stringify(pub2));
+  const req = { headers: new Headers({ 'X-Admin-Secret': 'sekrit' }) };
+  const g = guardStatus({ ADMIN_SECRET: 'sekrit' }, req);          // admin view
   check('unset env → the DEFAULT limit (not 0)', g.buckets.transcribe.configuredPerHour === 4, JSON.stringify(g.buckets.transcribe));
-  check('an explicit 0 disables the bucket', guardStatus({ RATE_PROBE_PER_HOUR: '0' }).buckets.probe.configuredPerHour === 0);
-  check('an explicit override wins', guardStatus({ RATE_TRANSCRIBE_PER_HOUR: '9' }).buckets.transcribe.configuredPerHour === 9);
+  check('an explicit 0 disables the bucket', guardStatus({ ADMIN_SECRET: 'sekrit', RATE_PROBE_PER_HOUR: '0' }, req).buckets.probe.configuredPerHour === 0);
+  check('an explicit override wins', guardStatus({ ADMIN_SECRET: 'sekrit', RATE_TRANSCRIBE_PER_HOUR: '9' }, req).buckets.transcribe.configuredPerHour === 9);
   check('adminSecretConfigured is a boolean', typeof g.adminSecretConfigured === 'boolean');
+  check('the new H-fix buckets exist (search, humantoken)', g.buckets.search != null && g.buckets.humantoken != null, JSON.stringify(Object.keys(g.buckets)));
 });
 
 test('/api/transcribe is cost-guarded (the contract paths are not)', async () => {

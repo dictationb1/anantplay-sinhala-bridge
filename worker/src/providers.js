@@ -211,7 +211,13 @@ async function paTranslateCues(env, cfg, items, fetchImpl) {
     if (!j || !Array.isArray(j[0]) || j[0].length !== slice.length) {
       throw new ProviderError('pa', 502, 'bad pa answer shape');
     }
-    for (let k = 0; k < slice.length; k++) slice[k].out = unescapeFromPa(String(j[0][k]));
+    for (let k = 0; k < slice.length; k++) {
+      const v = unescapeFromPa(String(j[0][k]));
+      // v5.2.1: an empty element is a provider failure — the OLD code fell back
+      // to the ENGLISH source line and leaked it into the translation (Muse D)
+      if (!String(v).replace(/\s/g, '')) throw new ProviderError('pa', 502, 'empty answer element for line ' + k);
+      slice[k].out = v;
+    }
   }
   // Rebuild: zip everything back per-cue, passthrough lines verbatim
   const byCue = new Map();
@@ -307,7 +313,12 @@ async function gtxTranslateCues(env, cfg, items) {
     if (!Array.isArray(j) || j.length !== slice.length || j.some((t) => t === null || t === undefined)) {
       throw new ProviderError('google_gtx', 502, 'bad gtx answer shape (' + (Array.isArray(j) ? j.length + ' answers for ' + slice.length + ' lines' : 'non-JSON' + (/<html/i.test(raw) ? ' (captcha page)' : '')) + ')');
     }
-    for (let k = 0; k < slice.length; k++) slice[k].out = String(j[k]); // verbatim — ZWJ and tags untouched
+    for (let k = 0; k < slice.length; k++) {
+      const v = String(j[k]);
+      // v5.2.1: an empty element is a provider failure (never a silent drop)
+      if (!v.replace(/\s/g, '')) throw new ProviderError('google_gtx', 502, 'empty answer element for line ' + k);
+      slice[k].out = v; // verbatim — ZWJ and tags untouched
+    }
   }
   const byCue = new Map();
   for (const slot of slots) {
@@ -402,7 +413,8 @@ async function azureTranslateCues(env, cfg, items) {
     }
     for (let k = 0; k < chunk.length; k++) {
       const t = arr[k] && arr[k].translations && arr[k].translations[0] && arr[k].translations[0].text;
-      if (typeof t !== 'string') throw new ProviderError('azure', 502, 'missing azure translation for item ' + chunk[k].i);
+      // v5.2.1: an EMPTY answer is a provider failure, never a silent success
+      if (typeof t !== 'string' || !t.replace(/\s/g, '')) throw new ProviderError('azure', 502, 'missing/empty azure translation for item ' + chunk[k].i);
       // v5: the numbered protocol rides INSIDE each Text element — unwrap the
       // 'n|' prefix (the v4.1 delivery leaked it into every translated cue;
       // position-aligned fallback when the model drops the prefix)
@@ -412,11 +424,19 @@ async function azureTranslateCues(env, cfg, items) {
   return out;
 }
 
-/** v5: strip a leading 'n|' from an MT answer element; null when absent. */
+/**
+ * v5.2.1: strip a leading 'n|' from an MT answer element.
+ *  · TWO-argument form (provider context): the marker MUST carry this item's
+ *    number. A RE-numbered marker ("7|…" for item 2) is a protocol violation —
+ *    it throws ProviderError so the failover chain runs (the v5.2 code silently
+ *    unwrapped by position and let shifting answers through — Muse Blocker D).
+ *  · ONE-argument form (defensive/validator context): lenient unwrap.
+ */
 function unwrapNumbered(t, expectedN) {
   const m = /^\s*(\d+)\s*\|\s?([\s\S]*)$/.exec(String(t));
+  if (m && expectedN === undefined) return m[2];
   if (m && Number(m[1]) === Number(expectedN)) return m[2];
-  if (m) return m[2];   // a renumbered prefix: still unwrap (position keeps alignment)
+  if (m) throw new ProviderError('protocol', 502, 'renumbered marker: item ' + expectedN + ' answered with "' + m[1] + '|' + '"');
   return String(t);     // no prefix: the answer IS the cue text
 }
 
@@ -498,7 +518,8 @@ async function googleV3TranslateCues(env, cfg, items) {
     }
     for (let k = 0; k < chunk.length; k++) {
       const t = ts[k] && ts[k].translatedText;
-      if (typeof t !== 'string') throw new ProviderError('google_v3', 502, 'missing google translation');
+      // v5.2.1: an EMPTY answer is a provider failure, never a silent success
+      if (typeof t !== 'string' || !t.replace(/\s/g, '')) throw new ProviderError('google_v3', 502, 'missing/empty google translation');
       out[items.indexOf(chunk[k])] = unwrapNumbered(t, chunk[k].i);
     }
   }

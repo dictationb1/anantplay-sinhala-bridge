@@ -169,11 +169,22 @@ export function titleYearMatch(postTitle, searchedTitle, year) {
  *  A post with NO identity evidence whatsoever can never pass. */
 function lankanAdmission(env, source, postTexts, imdb, ids, title, year, season, episode) {
   const joined = [].concat(postTexts || []).filter(Boolean).join(' ');
-  // 1. IMDb gate
+  // 1. IMDb gate — v5.2.1: a page printing SEVERAL distinct tt ids (an index
+  //    page listing many movies) is only admitted for the requested id when
+  //    the title ALSO matches: a foreign post that merely PRINTS our id (in a
+  //    "related" list) can no longer hijack the slot.
   if (imdb && ids && ids.length) {
-    if (ids.indexOf(imdb) < 0) {
-      noteTrace(env, source, 'reject', 'post prints tt ids ' + [...new Set(ids)].slice(0, 3).join(',') + ' but not the requested ' + imdb);
+    const uniq = [...new Set(ids)];
+    if (uniq.indexOf(imdb) < 0) {
+      noteTrace(env, source, 'reject', 'post prints tt ids ' + uniq.slice(0, 3).join(',') + ' but not the requested ' + imdb);
       return null;
+    }
+    if (uniq.length > 1) {
+      const m = strongTitleMatch(joined, title, year);
+      if (!m.ok) {
+        noteTrace(env, source, 'reject', 'multi-id page (' + uniq.length + ' ids) and the title gate failed: ' + m.reason);
+        return null;
+      }
     }
     return { identity: 'imdb' };
   }
@@ -523,7 +534,10 @@ export async function subsourceSearch(env, imdb, season, episode, osCode, apiKey
     }
     out.push({
       provider: 'subsource', id: 'subsource:' + o.subtitleId,
-      url: 'https://api.subsource.net/api/v1/subtitles/' + o.subtitleId + '/download?api_key=' + encodeURIComponent(apiKey),
+      // v5.2.1 (Muse G): KEYLESS download URL — the api_key is injected into
+      // the outgoing request at fetch time and never rides in rows, tokens,
+      // the fleet cache or anything a user can copy.
+      url: 'https://api.subsource.net/api/v1/subtitles/' + o.subtitleId + '/download',
       lang: String(osCode).toLowerCase(), release: release || 'Subsource ' + o.subtitleId,
       fileName: (release || 'Subsource ' + o.subtitleId).replace(/\.srt$/, '') + '.srt',
       ai: false, downloads: Math.max(0, Number(o.downloads || 0)), hearingImpaired: !!o.hearingImpaired, tier: 1,
@@ -675,6 +689,8 @@ export async function searchHumanSubs(env, q) {
       if (apiSources.has(row.provider) && !row.identity) {
         row.identity = 'imdb-exact';
         if (!row.episodeGate) row.episodeGate = season === 0 ? undefined : (episodeScoped ? 'exact' : 'unproven');
+        if (row.forced === undefined) row.forced = looksForcedOrHi(row.release || row.fileName || '');
+        if (row.fps === undefined) row.fps = fpsEvidenceOf(row.release || row.fileName || '');
       }
     }
     byLang[os] = dedupeAndRank(byLang[os], { type, season, episode });
@@ -698,16 +714,31 @@ export async function searchHumanSubs(env, q) {
 export function dedupeAndRank(rows, opts) {
   const o = opts || {};
   const isEpisode = o.type === 'series' && Number(o.season) > 0 && Number(o.episode) > 0;
+  const gateRank = (r) => (isEpisode ? (r.episodeGate === 'exact' ? 0 : 1) : 0);
+  const identRank = (r) => (r.identity === 'imdb' || r.identity === 'imdb-exact' ? 0 : 1);
+  // v5.2.1 (Muse Blocker B): SORT FIRST, then dedupe. The v5.2 order deduped
+  // in arrival order — an ai row or a worse duplicate arriving BEFORE a better
+  // one silently evicted the better row. Now the comparator decides first and
+  // the FIRST surviving row of a duplicate pair is by definition the better.
+  const eligible = (rows || []).filter((r) => {
+    if (!r || !r.url) return false;
+    // the irrelevance cut-off (episode requests)
+    if (isEpisode && r.episodeGate === 'mismatch') return false;
+    // a Lankan row with NO identity evidence at all never exists (defence in
+    // depth against stale pre-v5.2 caches / future adapter regressions)
+    if (r.tier === 0 && !r.identity) return false;
+    return true;
+  });
+  eligible.sort((a, b) =>
+    (gateRank(a) - gateRank(b)) ||
+    (identRank(a) - identRank(b)) ||
+    (Number(a.tier ?? 1) - Number(b.tier ?? 1)) ||
+    (Number(a.forced ? 1 : 0) - Number(b.forced ? 1 : 0)) ||
+    (Number(b.downloads || 0) - Number(a.downloads || 0)));
   const seenUrl = new Set();
   const seenRelease = new Set();
   const out = [];
-  for (const r of rows || []) {
-    if (!r || !r.url) continue;
-    // the irrelevance cut-off (episode requests)
-    if (isEpisode && r.episodeGate === 'mismatch') continue;
-    // a Lankan row with NO identity evidence at all never exists (defence in
-    // depth against stale pre-v5.2 caches / future adapter regressions)
-    if (r.tier === 0 && !r.identity) continue;
+  for (const r of eligible) {
     if (seenUrl.has(r.url)) continue;
     const rel = String(r.release || r.fileName || '').toLowerCase().replace(/\.(srt|ass|ssa|vtt|zip)$/, '');
     if (rel && seenRelease.has(rel)) continue;
@@ -715,14 +746,6 @@ export function dedupeAndRank(rows, opts) {
     if (rel) seenRelease.add(rel);
     out.push(r);
   }
-  const gateRank = (r) => (isEpisode ? (r.episodeGate === 'exact' ? 0 : 1) : 0);
-  const identRank = (r) => (r.identity === 'imdb' || r.identity === 'imdb-exact' ? 0 : 1);
-  out.sort((a, b) =>
-    (gateRank(a) - gateRank(b)) ||
-    (identRank(a) - identRank(b)) ||
-    (Number(a.tier ?? 1) - Number(b.tier ?? 1)) ||
-    (Number(a.forced ? 1 : 0) - Number(b.forced ? 1 : 0)) ||
-    (Number(b.downloads || 0) - Number(a.downloads || 0)));
   return out;
 }
 

@@ -272,8 +272,10 @@ test('cold full-movie si translation (search + download + translation) ≤ 25 su
 test('fast pivot path: non-English pivots probe ONLY tsdb + stremio (never Lankan, never keyed sources)', async () => {
   const origFetch = globalThis.fetch;
   const hits = { tsdb: 0, stremio: 0, os: 0, lankan: 0, subdl: 0, subsource: 0, cinemeta: 0 };
+  // v5.2.1: real Devanagari — the pivot base-language script check rejects
+  // romanized "Hindi line N" fixtures (Muse Blocker D: mislabeled bases)
   const HI_SRT = Array.from({ length: 40 }, (_, i) =>
-    `${i + 1}\n00:00:${String(i % 60).padStart(2, '0')},000 --> 00:00:${String(i % 60).padStart(2, '0')},900\nHindi line ${i + 1}`).join('\n\n') + '\n';
+    `${i + 1}\n00:00:${String(i % 60).padStart(2, '0')},000 --> 00:00:${String(i % 60).padStart(2, '0')},900\nहिन्दी पंक्ति ${i + 1}`).join('\n\n') + '\n';
   globalThis.fetch = async (url, init) => {
     const u = String(url);
     if (u.indexOf('rest.opensubtitles.org') >= 0) { hits.os++; return new Response(JSON.stringify([]), { status: 200 }); }

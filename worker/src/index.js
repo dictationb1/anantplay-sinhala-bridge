@@ -49,7 +49,7 @@
 import {
   MAX_B64_CHARS, MAX_UNCOMPRESSED_BYTES, MAX_PUBLISH_BYTES,
   sha256Hex, isValidToken, toCleanSrt, parseSrtCues, reassembleSrt, hasStorage,
-  publishSrt, getSrt, isGzip, isZip, zipEntries, pickBestEntry, entryRank,
+  publishSrt, getSrt, deleteStoredSrt, isGzip, isZip, zipEntries, pickBestEntry, entryRank,
   isSubtitleEntry, unzipBest, decompressAny, openSubsSearch, stremioOsSearch, subdlSearch,
   pirateLkSearch, fetchUpstreamSub, assertSafeUpstreamUrl, isPrivateHost, hostAllowed,
   safeFetchBytes, readStreamCapped, b64ToBytes, json, SRT_HEADERS, limits,
@@ -64,7 +64,7 @@ import {
   translateDirectSub, translateBatchRobust as pipelineTranslateBatchRobust,
   getJob, kvGet, kvPut, deterministicToken, acquireLock, errorJobIsStale,
   parseStremioId, stremioSubtitleEntries, langJobIdOf, metaOf,
-  v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken,
+  v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken, jobIsStale,
 } from './pipeline.js';
 import { LANGUAGES, CHIP_LANGS, DEFAULT_LANG, pivotCandidatesFor } from './languages.js';
 import { chainOf, providerStatus, DEFAULT_CHAIN, geminiTranslateCues, paConfigured } from './providers.js';
@@ -101,7 +101,7 @@ async function translateBatchRobust(env, a, b, c) {
 export {
   // lib (v2.1 exports kept — every existing test keeps passing unchanged)
   sha256Hex, toCleanSrt, parseSrtCues, reassembleSrt, isGzip, isZip, zipEntries,
-  pickBestEntry, entryRank, isSubtitleEntry, unzipBest, decompressAny, publishSrt,
+  pickBestEntry, entryRank, isSubtitleEntry, unzipBest, decompressAny, publishSrt, deleteStoredSrt,
   getSrt, hasStorage, isValidToken, openSubsSearch, stremioOsSearch, subdlSearch, pirateLkSearch,
   fetchUpstreamSub, assertSafeUpstreamUrl, isPrivateHost, hostAllowed, safeFetchBytes,
   readStreamCapped, limits, catalogRoutes,
@@ -113,7 +113,7 @@ export {
   translateBatchRobust,
   // v5 (functions only — workerd rejects exported constants)
   parseStremioId, stremioSubtitleEntries, langJobIdOf, sourceFleet, searchHumanSubsCached,
-  v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken,
+  v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken, jobIsStale,
   isAudioType, transcribeAudio, groqWhisperTranscribe, groqConfigured, segmentsToCues, wordsToCues, transcriptToCues, cuesToSrt,
   encodeV5TokenLib as encodeV5Token, decodeV5Token,
   robotsDisallowsAll, parseVttCues, msToSrtTs,
@@ -528,7 +528,7 @@ async function handleRequest(request, env, ctx) {
       headers: {
         'Access-Control-Allow-Origin': '*',
         'Access-Control-Allow-Methods': 'GET,POST,OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, X-SubDL-Key, X-Gemini-Key, X-Gemini-Model, X-Subsource-Key, X-Groq-Key',
+        'Access-Control-Allow-Headers': 'Content-Type, X-SubDL-Key, X-Gemini-Key, X-Gemini-Model, X-Subsource-Key, X-Groq-Key, X-Admin-Secret',
         'Access-Control-Expose-Headers': 'X-Sub-Quality, X-Polish-Status, X-Sub-Lang, X-Sub-Source, Retry-After',
         'Access-Control-Max-Age': '86400',
       },
@@ -590,8 +590,9 @@ async function handleRequest(request, env, ctx) {
       chainsByLang: Object.fromEntries(CHIP_LANGS.concat(['hi', 'zh-CN', 'ur']).map((c) => [c, chainOf(env, c)])),
       translatePa: { enabled: paConfigured(env), note: paConfigured(env) ? 'Layer-1 keyless NMT (failover-protected)' : 'set ENABLE_TRANSLATE_PA=true + TRANSLATE_PA_KEY to activate' },
       companion: { defaultWorkerUrl: 'https://anantplay-si-subs-bridge.techworldlk.workers.dev' },
-      // v5.2: the cost-guard configuration (limits only — never secret values)
-      guards: guardStatus(env),
+      // v5.2.1: the cost-guard configuration is ADMIN-ONLY (Muse Blocker H) —
+      // a public status response must not enumerate guard buckets/limits
+      guards: guardStatus(env, request),
     });
   }
 
@@ -621,20 +622,38 @@ async function handleRequest(request, env, ctx) {
   // listing's auto entries) · v5 human tokens (one upstream human file).
   const subMatch = /^\/sub\/([A-Za-z0-9_-]{8,700})\.srt$/.exec(p);
   if (subMatch) {
+    // v5.2.1 (Muse Blocker H): /sub/ serves content — GET/HEAD ONLY. A POST
+    // must never reach the pipeline/fetch machinery (it used to 502 through
+    // safeFetchBytes).
+    if (request.method !== 'GET' && request.method !== 'HEAD') {
+      return json({ ok: false, error: 'method not allowed — /sub/ serves GET/HEAD only' }, 405, { Allow: 'GET, HEAD' });
+    }
     const token = subMatch[1];
     const extraHosts = env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [];
+    const isV5Shaped = /^v5[A-Za-z0-9_-]{8,700}$/.test(token);
 
-    // 1. a stored .srt (legacy tokens + already-fetched human/job artifacts)
+    // v5.2.1 (Muse Blocker A): v5-shaped tokens are DECODED BEFORE any stored
+    // blob is served. A pre-schema (or tampered) token can never resurface a
+    // degraded artifact through a fresh URL — the schema check lives in the
+    // decoders (v === 52). Legacy 16-hex tokens keep the v4 blob-first
+    // contract untouched.
     let text = null;
-    try {
-      text = await getSrt(env, token);
-    } catch (e) {
-      text = null;
+    if (!isV5Shaped) {
+      try {
+        text = await getSrt(env, token);
+      } catch (e) {
+        text = null;
+      }
+      if (text !== null) return srtResponse(request, text, await jobForToken(env, token).catch(() => null));
     }
-    if (text === null) {
-      // 2. a v5 self-describing token?
-      const payload = decodeV5Token(token);
+    {
+      const payload = isV5Shaped ? decodeV5Token(token) : null;
       const jobTok = payload ? decodeV5JobToken(payload) : null;
+      const humanTok = payload && !jobTok ? decodeV5HumanToken(payload) : null;
+      if (isV5Shaped && !jobTok && !humanTok) {
+        // schema-invalid / tampered v5 token — never serve anything under it
+        return new Response('subtitle expired or not found\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' } });
+      }
       if (jobTok) {
         // ── the v5 job flow: done → 200 · translating → 202 (+Retry-After) ·
         //    none → LAZY START in ctx.waitUntil → instant 202. Official
@@ -648,14 +667,22 @@ async function handleRequest(request, env, ctx) {
         const wantFresh = url.searchParams.get('fresh') === '1';
         let job = null;
         try { job = await getJob(env, jobId); } catch (e) { job = null; }
-        const stale = job && job.status === 'error' && errorJobIsStale(job);
-        if (job && job.status === 'done' && job.siToken && !wantFresh) {
+        // v5.2.1 (Muse Blocker A): staleness covers EVERY status — a pre-bump
+        // done/translating job is NEVER served/resumed. Its artifact is deleted
+        // and the request lazily re-runs the pipeline fresh.
+        const stale = job ? jobIsStale(job) : false;
+        if (stale && job && job.siToken) {
+          await getSrt(env, job.siToken).catch(() => {}); // (touch to keep KV shape consistent)
+          await deleteStoredSrt(env, job.siToken).catch(() => {});
+        }
+        if (job && job.status === 'done' && job.siToken && !wantFresh && !stale) {
           const done = await getSrt(env, job.siToken).catch(() => null);
           if (done !== null) return srtResponse(request, done, job);
           // the artifact vanished (KV eviction): fall through to a lazy restart
         }
-        if (job && job.status === 'translating' && !wantFresh) return pendingResponse(job);
+        if (job && job.status === 'translating' && !wantFresh && !stale) return pendingResponse(job);
         if (job && job.status === 'error' && !stale && !wantFresh) {
+          // (fresh error job — the honest verdict below)
           // v5.1 HONESTY: the exact scrubbed error + code, never a hardcoded
           // string — AND the failure lands in the /api/diag event ring so Tab 4
           // shows the real root cause immediately.
@@ -677,7 +704,11 @@ async function handleRequest(request, env, ctx) {
         // job states above and never reach this branch.
         const guard = await rateLimit(env, request, 'jobstart');
         if (!guard.ok) {
-          return json({ ok: false, status: 'error', errorCode: 'rate-limited', jobId, lang: jobTok.lang, error: 'too many new translation jobs this hour (limit ' + guard.limit + ') — set RATE_JOBSTART_PER_HOUR or send X-Admin-Secret' }, 429, { 'Retry-After': '600' });
+          // v5.2.1 (Muse Blocker H): an exhausted START budget must NOT break
+          // AnantPlay's 202-poll contract. The player gets a CONTRACT-SAFE 202
+          // with a real Retry-After; the diag ring records the throttle.
+          recordEvent('guard', 'jobstart', 'throttled', 202, 0, 'jobstart budget exhausted — 202 + Retry-After (limit ' + guard.limit + '/h)');
+          return json({ status: 'translating', progress: 0, done: 0, total: null, eta_sec: Number(guard.retryAfterSec) || 60, jobId, lang: jobTok.lang, throttled: true }, 202, { 'Retry-After': String(Number(guard.retryAfterSec) || 60) });
         }
         // lazy start: kick the full pipeline (human fleet → pivot source →
         // translate) in the background and answer 202 immediately
@@ -695,11 +726,27 @@ async function handleRequest(request, env, ctx) {
         if (ctx && typeof ctx.waitUntil === 'function') ctx.waitUntil(started);
         return json({ status: 'translating', progress: 0, done: 0, total: null, eta_sec: 20, jobId, lang: jobTok.lang, fresh: wantFresh || undefined }, 202, { 'Retry-After': '8' });
       }
-      const humanTok = payload ? decodeV5HumanToken(payload) : null;
       if (humanTok) {
         // ── the v5 human flow: fetch the ONE upstream file (SSRF re-validated
         //    here — the token payload is attacker-writable by design), verify,
         //    publish permanently, serve 200. Every later fetch is a KV hit.
+        try {
+          const cachedHuman = await getSrt(env, token);
+          if (cachedHuman !== null) {
+            return srtResponse(request, cachedHuman, {
+              lang: humanTok.osLang, quality: 'human', provider: 'bridge-cache', release: humanTok.release,
+            });
+          }
+        } catch (e) { /* fall through to the fetch */ }
+        // v5.2.1 (Muse Blocker H): only REAL upstream fetches consume the
+        // human-token bucket (cache hits above are free) — a token farm can no
+        // longer mint tokens for arbitrary URLs and fetch without limit.
+        {
+          const g = await rateLimit(env, request, 'humantoken');
+          if (!g.ok) {
+            return json({ status: 'translating', progress: 0, done: 0, total: null, eta_sec: Number(g.retryAfterSec) || 60, throttled: true }, 202, { 'Retry-After': String(Number(g.retryAfterSec) || 60) });
+          }
+        }
         let upstream;
         try {
           upstream = assertSafeUpstreamUrl(humanTok.url, { allowHttp: false, extraHosts });
@@ -709,9 +756,13 @@ async function handleRequest(request, env, ctx) {
         try {
           // v5.2: the s/e identity from the token selects the right entry when
           // the upstream file is a season-pack zip (never first-entry-wins)
+          // v5.2.1 (Muse G): keyless token URLs + fetch-time credential
+          // injection for the key-gated provider host.
+          const subKey = String(request.headers.get('X-Subsource-Key') || (env && env.SUBSOURCE_API_KEY) || '').trim();
           const body = await fetchUpstreamSub(upstream.toString(), {
             allowHttp: false, extraHosts,
             season: humanTok.season || 0, episode: humanTok.episode || 0,
+            authParams: subKey && /(^|\.)subsource\.net$/.test(upstream.hostname) ? { api_key: subKey } : undefined,
           });
           // v5.1 upstream mislabel guard (LIVE-PROVEN: a "si" file on
           // tt0468569 is pure English) — never publish a wrong-language file
@@ -751,12 +802,6 @@ async function handleRequest(request, env, ctx) {
       if (job && job.status === 'error') return json({ status: 'error', error: job.error || 'job failed' }, 410);
       return new Response('subtitle expired or not found\n', { status: 404, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' } });
     }
-    {
-      // v4.1 two-stage headers: the player hot-swaps when quality flips to
-      // cinema-polished (X-Polish-Status: pending → done)
-      const job = await jobForToken(env, token).catch(() => null);
-      return srtResponse(request, text, job || null);
-    }
   }
 
   // ── dynamic catalog JSONs (live-host generated) ──
@@ -770,7 +815,8 @@ async function handleRequest(request, env, ctx) {
     const season = Math.max(0, Math.min(999, Number(url.searchParams.get('season') || 0) || 0));
     const episode = Math.max(0, Math.min(9999, Number(url.searchParams.get('episode') || 0) || 0));
     if (/^tt\d{4,10}$/.test(imdbIn)) {
-      const meta = await cinemetaMeta(type, imdbIn, env).catch(() => ({ imdb: imdbIn, name: imdbIn, year: '' }));
+      // v5.2.1: cinemetaMeta resolves null on a missing/stub meta — honest fallback here
+      const meta = await cinemetaMeta(type, imdbIn, env).catch(() => null) || { imdb: imdbIn, name: imdbIn, year: '' };
       return json({ ok: true, type, imdb: imdbIn, name: meta.name, year: meta.year, season, episode });
     }
     const title = String(url.searchParams.get('title') || '').trim();
@@ -817,6 +863,26 @@ async function handleRequest(request, env, ctx) {
     const idHasEpisode = /:\d{1,4}:\d{1,5}/.test(idSeg);
     const season = idHasEpisode ? vid.season : (qsSeason !== null ? qsSeason : (vid.season || undefined));
     const episode = idHasEpisode ? vid.episode : (qsEpisode !== null ? qsEpisode : (vid.episode || undefined));
+    // v5.2.1 (Muse Blocker H2): a query-param request that would actually START
+    // work consumes the jobstart bucket (cached polls never do). An exhausted
+    // budget answers the contract-safe 202 + Retry-After, never a 429/5xx to
+    // a polling client.
+    {
+      const peekLang = isKnownLang(url.searchParams.get('lang') || '') ? url.searchParams.get('lang') : 'si';
+      const peekId = langJobIdOf(type, vid.imdb, season === undefined ? 0 : Number(season) || 0, episode === undefined ? 0 : Number(episode) || 0, peekLang);
+      const peekJob = await getJob(env, peekId).catch(() => null);
+      const cachedNow = peekJob && !jobIsStale(peekJob) && url.searchParams.get('fresh') !== '1';
+      if (!cachedNow) {
+        const g = await rateLimit(env, request, 'jobstart');
+        if (!g.ok) {
+          return json({
+            ok: true, jobId: peekId, status: 'translating', progress: 0, done: 0, total: null,
+            eta_sec: Number(g.retryAfterSec) || 60, throttled: true,
+            source: null, lang: peekLang,
+          }, 202, { 'Retry-After': String(Number(g.retryAfterSec) || 60) });
+        }
+      }
+    }
     const r = await ensureSubtitleJob(env, ctx, {
       type,
       imdb: vid.imdb,
@@ -886,6 +952,10 @@ async function handleRequest(request, env, ctx) {
 
   // ── API: search (server-side User-Agent) ──
   if (p === '/api/search' && request.method === 'GET') {
+    // v5.2.1 (Muse Blocker H): /api/search fans out to the whole source fleet —
+    // it was the ONE unguarded expensive GET. Own bucket now.
+    const g = await rateLimit(env, request, 'search');
+    if (!g.ok) return json({ ok: false, error: 'search budget exhausted for this hour (limit ' + g.limit + ')' }, 429, { 'Retry-After': String(g.retryAfterSec || 3600) });
     const imdb = url.searchParams.get('imdb') || '';
     if (!/^tt\d{4,10}$/.test(imdb)) return json({ ok: false, error: 'bad imdb' }, 400);
     const season = Math.max(0, Math.min(999, Number(url.searchParams.get('season') || 0) || 0));
@@ -917,9 +987,13 @@ async function handleRequest(request, env, ctx) {
     }
     if (!hasStorage(env)) return json({ ok: false, error: 'no storage: bind SUBS_KV (wrangler kv namespace create SUBS_KV) or deploy to a zone with the Cache API' }, 503);
     try {
+      // v5.2.1 (Muse G): the Subsource credential is injected into the
+      // OUTGOING request only — the row URL stays keyless everywhere else.
+      const subKey = String(request.headers.get('X-Subsource-Key') || (env && env.SUBSOURCE_API_KEY) || '').trim();
       const text = await fetchUpstreamSub(parsed.toString(), {
         allowHttp: false,
         extraHosts: env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [],
+        authParams: subKey && /(^|\.)subsource\.net$/.test(parsed.hostname) ? { api_key: subKey } : undefined,
       });
       const pub = await publishSrt(env, text);
       return json({ ok: true, url: new URL(request.url).origin + pub.url, token: pub.token, bytes: text.length, cues: parseSrtCues(text).length });
