@@ -301,6 +301,11 @@ jobs:
           mkdir -p jni/arm64-v8a jni/armeabi-v7a
           sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-unpatched.log"
           ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-unpatched.log"
+          # keep the baseline under a distinct name: build.sh does not stamp
+          # VERSION_NAME into the TEST_EXPORT names, so the two builds would
+          # otherwise overwrite each other.
+          mkdir -p "$RUNNER_TEMP/baseline"
+          cp ./*.apk "$RUNNER_TEMP/baseline/"
 
       - name: Apply pr-patch/01-06 stacked
         run: |
@@ -321,6 +326,36 @@ jobs:
           cd "$RUNNER_TEMP/app"
           sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-patched.log"
           ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+
+      # The patched APK must be individually provable: build.sh ignores
+      # VERSION_NAME for TEST_EXPORT names, so the proof is a second APK linked
+      # from the PATCHED tree with an explicit --version-name and signed with the
+      # build's own key. Its dex also round-trips through dexdump, which is a
+      # direct check that the patched code is inside.
+      - name: Build PATCHED PROOF APK (explicitly stamped, dex-verified)
+        run: |
+          cd "$RUNNER_TEMP/app"
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          JAR=$ANDROID_HOME/platforms/android-34/android.jar
+          $BT/aapt2 link -o build/proof.apk -I "$JAR" --manifest build/AndroidManifest-android-test.xml \
+            build/res.zip -A assets -A build/flavor-android \
+            --min-sdk-version 26 --target-sdk-version 34 \
+            --version-code 22801 --version-name 2.28.0-patched
+          (cd build && zip -q proof.apk classes*.dex && zip -qr proof.apk lib)
+          $BT/zipalign -f -p 4 build/proof.apk build/proof-aligned.apk
+          $BT/apksigner sign --ks release.jks --ks-pass file:release.pass \
+            --v4-signing-enabled false --out AnantPlay-Android-patched-proof.apk build/proof-aligned.apk
+          {
+            echo "=== PROOF APK badging"
+            $BT/aapt2 dump badging AnantPlay-Android-patched-proof.apk | head -2
+            echo "=== patched symbols present in the dex"
+            unzip -p AnantPlay-Android-patched-proof.apk classes.dex > /tmp/proof.dex
+            for sym in 'imdbFor' 'pageEpisode' 'pageYear'; do
+              n=$(strings /tmp/proof.dex | grep -c "$sym" || true)
+              echo "  $sym occurrences: $n"
+              [ "$n" -gt 0 ] || { echo "PROOF FAILED: $sym missing from the patched dex"; exit 1; }
+            done
+          } 2>&1 | tee "$GITHUB_WORKSPACE/patched-proof.log"
 
       - name: Probe how build.sh honours VERSION_NAME
         run: |
@@ -348,6 +383,8 @@ jobs:
         run: |
           mkdir -p apk
           cp "$RUNNER_TEMP"/app/*.apk apk/ 2>/dev/null || true
+          cp "$RUNNER_TEMP"/baseline/*.apk apk/baseline- 2>/dev/null || true
+          for f in "$RUNNER_TEMP"/baseline/*.apk; do [ -f "$f" ] && cp "$f" "apk/baseline-$(basename "$f")"; done
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           [ -x "$BT/aapt2" ] || BT=$(dirname "$(find "$ANDROID_HOME" -name aapt2 -type f 2>/dev/null | sort -V | tail -1)")
           echo "build-tools: $BT"
@@ -378,6 +415,7 @@ jobs:
             build-patched.log
             patch-apply.log
             apk-manifest.txt
+            patched-proof.log
             apk/*.apk
           if-no-files-found: warn
           retention-days: 14
@@ -575,8 +613,9 @@ jobs:
           # 1. locate the APK (the artifact layout is not worth guessing)
           echo "--- what the download produced:" >> emulator-scenarios.log
           find artifacts -name '*.apk' >> emulator-scenarios.log 2>&1 || true
-          APK=$(find artifacts -name 'AnantPlay-Android-test.apk' | head -1)
-          [ -n "$APK" ] || APK=$(find artifacts -name '*.apk' | head -1)
+          # Prefer the explicitly PATCHED proof build; never install a baseline.
+          APK=$(find artifacts -name 'AnantPlay-Android-patched-proof.apk' | head -1)
+          [ -n "$APK" ] || APK=$(find artifacts -name 'AnantPlay-Android-test.apk' ! -name 'baseline-*' | head -1)
           if [ -z "$APK" ]; then
             report "no .apk in the downloaded artifact"; find artifacts -type f | head -20 >> emulator-scenarios.log; exit 1
           fi
