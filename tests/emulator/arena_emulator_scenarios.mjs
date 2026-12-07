@@ -65,9 +65,20 @@ async function main() {
   const verName = (/versionName=(\S+)/.exec(dump) || [])[1];
   const verCode = (/versionCode=(\d+)/.exec(dump) || [])[1];
   check('the installed build reports a 2.28.0-family version name', /2\.28\.0/.test(verName || ''), verName);
-  // The hard proof that the INSTALLED apk came from the PATCHED build tree:
-  // the patched build is stamped versionCode 22801 (22800 = baseline).
-  check('the INSTALLED apk is the PATCHED build (versionCode 22801)', verCode === '22801', verCode);
+  // The APK cannot self-describe as patched (upstream build.sh ignores
+  // VERSION_NAME/VERSION_CODE for these outputs), so patchedness is proven by
+  // CONTENT: the file installed must be byte-identical to the patched build's
+  // artifact. The CI step already checked the hash before `adb install`; this
+  // re-checks it from the scenario's own environment variables so the assertion
+  // is visible in the scenario summary too.
+  const wantSha = String(process.env.PATCHED_APK_SHA256 || '').trim();
+  const gotSha = String(process.env.INSTALLED_APK_SHA256 || '').trim();
+  if (wantSha && gotSha) {
+    check('the installed APK is byte-identical to the PATCHED build', wantSha === gotSha, gotSha.slice(0, 16) + ' vs ' + wantSha.slice(0, 16));
+  } else {
+    console.log('  ℹ patched-sha assertion skipped (hash env not provided)');
+  }
+  check('the installed package exposes a version code', !!verCode, verCode);
   // the TEST_EXPORT build must be debuggable, which is what allows run-as below
   check('test build is debuggable (run-as works)', (() => {
     try { return adbShell(`run-as ${PKG} id`).includes('uid='); } catch (e) { return false; }

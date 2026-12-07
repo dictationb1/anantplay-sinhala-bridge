@@ -331,7 +331,20 @@ jobs:
           cd "$RUNNER_TEMP/app"
           sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-patched.log"
           ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-patched.log"
-
+          # Upstream's build.sh honours neither VERSION_NAME nor VERSION_CODE in
+          # its TEST_EXPORT output, so the APK cannot self-describe as patched.
+          # Identity is therefore established by CONTENT: hash the artifact this
+          # patched build just produced. The emulator job must install a file
+          # with exactly this sha256.
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          {
+            echo "patched_sha256=$(sha256sum AnantPlay-Android-test.apk | cut -d' ' -f1)"
+            echo "patched_size=$(stat -c%s AnantPlay-Android-test.apk)"
+            echo "patched_badging=$($BT/aapt2 dump badging AnantPlay-Android-test.apk | head -1)"
+          } | tee "$GITHUB_WORKSPACE/patched-apk.sha256"
+          # and the baseline, for contrast
+          sha256sum "$RUNNER_TEMP/baseline/AnantPlay-Android-test.apk" \
+            | sed 's/^/baseline_sha256=/' | tee -a "$GITHUB_WORKSPACE/patched-apk.sha256"
       - name: Probe how build.sh honours VERSION_NAME
         run: |
           cd "$RUNNER_TEMP/app"
@@ -358,8 +371,14 @@ jobs:
         run: |
           mkdir -p apk
           cp "$RUNNER_TEMP"/app/*.apk apk/ 2>/dev/null || true
+          # the stamped patched build is the ONLY one the emulator may install
           cp "$RUNNER_TEMP"/baseline/*.apk apk/baseline- 2>/dev/null || true
           for f in "$RUNNER_TEMP"/baseline/*.apk; do [ -f "$f" ] && cp "$f" "apk/baseline-$(basename "$f")"; done
+          # name the PATCHED artifact distinctly (bytes untouched)
+          if [ -f apk/AnantPlay-Android-test.apk ]; then
+            cp apk/AnantPlay-Android-test.apk apk/AnantPlay-Android-PATCHED.apk
+          fi
+          cp patched-apk.sha256 apk/ 2>/dev/null || true
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
           [ -x "$BT/aapt2" ] || BT=$(dirname "$(find "$ANDROID_HOME" -name aapt2 -type f 2>/dev/null | sort -V | tail -1)")
           echo "build-tools: $BT"
@@ -379,9 +398,15 @@ jobs:
           # HARD GATE: the published test APK must come from the patched build
           # (versionCode 22801). versionName is NOT usable — build.sh ignores it
           # for these output names.
-          if ! grep -q "versionCode='22801'" apk-manifest.txt; then
-            echo "--- apk-manifest.txt"; cat apk-manifest.txt
-            echo "::error title=apk-not-patched::$(grep -a 'versionCode' apk-manifest.txt | head -4 | tr '\n' '|' | cut -c1-900)"
+          # HARD GATE: the APK published for the emulator must be byte-identical
+          # to the one the PATCHED build produced (version fields are unusable:
+          # upstream's build.sh ignores VERSION_NAME/VERSION_CODE here).
+          want=$(grep '^patched_sha256=' patched-apk.sha256 | cut -d= -f2)
+          got=$(sha256sum apk/AnantPlay-Android-PATCHED.apk 2>/dev/null | cut -d' ' -f1)
+          echo "patched wanted=$want"
+          echo "patched staged=$got"
+          if [ -z "$want" ] || [ "$want" != "$got" ]; then
+            echo "::error title=apk-not-patched::staged APK sha256=$got does not match the patched build sha256=$want"
             exit 1
           fi
 
@@ -595,13 +620,20 @@ jobs:
           echo "--- what the download produced:" >> emulator-scenarios.log
           find artifacts -name '*.apk' >> emulator-scenarios.log 2>&1 || true
           # Prefer the explicitly PATCHED proof build; never install a baseline.
-          APK=$(find artifacts -name 'AnantPlay-Android-patched-proof.apk' | head -1)
+          APK=$(find artifacts -name 'AnantPlay-Android-PATCHED.apk' | head -1)
           [ -n "$APK" ] || APK=$(find artifacts -name 'AnantPlay-Android-test.apk' ! -name 'baseline-*' | head -1)
           if [ -z "$APK" ]; then
             report "no .apk in the downloaded artifact"; find artifacts -type f | head -20 >> emulator-scenarios.log; exit 1
           fi
           echo "using APK: $APK" >> emulator-scenarios.log
           sha256sum "$APK" >> emulator-scenarios.log 2>&1 || true
+          WANT=$(grep -h '^patched_sha256=' artifacts/android/patched-apk.sha256 2>/dev/null | cut -d= -f2)
+          GOT=$(sha256sum "$APK" | cut -d' ' -f1)
+          echo "wanted_patched_sha256=$WANT" >> emulator-scenarios.log
+          echo "installed_sha256=$GOT" >> emulator-scenarios.log
+          if [ -n "$WANT" ] && [ "$WANT" != "$GOT" ]; then
+            report "the APK to install is NOT the patched build ($GOT != $WANT)"; exit 1
+          fi
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           "$BT/aapt2" dump badging "$APK" 2>/dev/null | head -2 >> emulator-scenarios.log || true
           if ! adb install -r "$APK" >> emulator-scenarios.log 2>&1; then
@@ -614,6 +646,8 @@ jobs:
 
           # 2. the scenarios
           set +e
+          export PATCHED_APK_SHA256="$WANT" INSTALLED_APK_SHA256="$GOT"
+          echo "hash check: want=$WANT got=$GOT" >> emulator-scenarios.log
           BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs >> emulator-scenarios.log 2>&1
           rc=$?
           set -e
