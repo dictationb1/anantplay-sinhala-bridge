@@ -574,6 +574,13 @@ jobs:
           echo "scenario exit=$rc"
           if [ "$rc" -ne 0 ]; then report "scenarios failed (exit $rc)"; exit "$rc"; fi
 
+          # Success still has to be inspectable: publish WHAT passed, not just
+          # that the step exited 0. This is read back through the checks API.
+          summary=$(sed -n '/ARENA_EMULATOR_SUMMARY_BEGIN/,/ARENA_EMULATOR_SUMMARY_END/p' emulator-scenarios.log | grep -v ARENA_EMULATOR_SUMMARY | tr '\n' '|' | cut -c1-1200)
+          echo "::notice title=emulator-summary::${summary:-summary block missing}"
+          installed=$(adb shell dumpsys package me.champdev.weblock 2>/dev/null | grep -m1 versionName | tr -d '\r')
+          echo "::notice title=installed-apk::${installed:-unknown}"
+
       - name: Emulator logs
         if: always()
         shell: bash

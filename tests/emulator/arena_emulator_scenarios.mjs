@@ -151,6 +151,13 @@ async function main() {
   adbShell(`dumpsys package ${PKG} > /data/local/tmp/pkg.txt`);
   try { writeFileSync(join(OUT, 'package-dump.txt'), adbShell(`run-as ${PKG} true && dumpsys package ${PKG}`)); } catch (e) { /* best effort */ }
   writeFileSync(join(OUT, 'scenarios.txt'), log.join('\n') + '\n');
+  // Emit a machine-readable summary so the CI annotation can carry WHAT was
+  // asserted (a bare "passed" is not evidence of anything).
+  const names = log.filter((l) => l.startsWith('  ✓')).map((l) => l.slice(4).replace(/\s*\[.*$/, '').trim());
+  console.log('ARENA_EMULATOR_SUMMARY_BEGIN');
+  console.log(`assertions_passed=${pass} assertions_failed=${fails.length}`);
+  for (const n of names) console.log('ok:' + n);
+  console.log('ARENA_EMULATOR_SUMMARY_END');
   console.log(`\n════ emulator scenarios: ${pass} PASS / ${fails.length} FAIL ════`);
   for (const f of fails) console.log('  ✗ ' + f);
   appendFileSync(join(OUT, 'scenarios.txt'), `\n${pass} PASS / ${fails.length} FAIL\n`);
