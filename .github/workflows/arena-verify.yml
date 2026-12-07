@@ -607,60 +607,53 @@ jobs:
         run: |
           SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
-            [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
+            if [ -d "$d" ]; then export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"; break; fi
           done
-          report() {
-            echo "::error title=emulator-step::$1 :: $(grep -aiE 'FAIL|CRASHED|Error|✗|not installed|denied' emulator-scenarios.log 2>/dev/null | head -8 | tr '\n' '|' | cut -c1-1200)"
+          LOG=emulator-scenarios.log
+          : > "$LOG"
+          guard() { # $1 = message, runs the tail through the annotation
+            echo "::error title=emulator-step::$1 :: $(tail -20 "$LOG" 2>/dev/null | tr '\n' '|' | cut -c1-1200)"
           }
-          : > emulator-scenarios.log
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then guard "step aborted rc=$rc at line $LINENO"; fi' EXIT
           set -x
-          adb devices -l >> emulator-scenarios.log 2>&1
 
-          # 1. locate the APK (the artifact layout is not worth guessing)
-          echo "--- what the download produced:" >> emulator-scenarios.log
-          find artifacts -name '*.apk' >> emulator-scenarios.log 2>&1 || true
-          # Prefer the explicitly PATCHED proof build; never install a baseline.
+          adb devices -l >> "$LOG" 2>&1 || true
+
+          # 1. locate the artifact the build job published
+          find artifacts -name '*.apk' >> "$LOG" 2>&1 || true
           APK=$(find artifacts -name 'AnantPlay-Android-PATCHED.apk' | head -1)
-          [ -n "$APK" ] || APK=$(find artifacts -name 'AnantPlay-Android-test.apk' ! -name 'baseline-*' | head -1)
-          if [ -z "$APK" ]; then
-            report "no .apk in the downloaded artifact"; find artifacts -type f | head -20 >> emulator-scenarios.log; exit 1
-          fi
-          echo "using APK: $APK" >> emulator-scenarios.log
-          sha256sum "$APK" >> emulator-scenarios.log 2>&1 || true
+          if [ -z "$APK" ]; then APK=$(find artifacts -name '*.apk' ! -name 'baseline-*' | head -1); fi
+          if [ -z "$APK" ]; then guard "no .apk in the downloaded artifact"; exit 1; fi
+          echo "using APK: $APK" >> "$LOG"
+
+          # 2. content proof: the installed file must BE the patched build
           WANT=$(grep -h '^patched_sha256=' artifacts/android/patched-apk.sha256 2>/dev/null | cut -d= -f2)
           GOT=$(sha256sum "$APK" | cut -d' ' -f1)
-          echo "wanted_patched_sha256=$WANT" >> emulator-scenarios.log
-          echo "installed_sha256=$GOT" >> emulator-scenarios.log
-          if [ -n "$WANT" ] && [ "$WANT" != "$GOT" ]; then
-            report "the APK to install is NOT the patched build ($GOT != $WANT)"; exit 1
-          fi
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
-          "$BT/aapt2" dump badging "$APK" 2>/dev/null | head -2 >> emulator-scenarios.log || true
-          if ! adb install -r "$APK" >> emulator-scenarios.log 2>&1; then
-            report "adb install failed"; tail -30 emulator-scenarios.log; exit 1
-          fi
-          if ! adb shell pm list packages 2>/dev/null | grep -q weblock; then
-            report "the package is not installed after adb install"; exit 1
-          fi
-          echo "installed:"; adb shell pm list packages | grep weblock
+          echo "wanted_patched_sha256=$WANT" >> "$LOG"
+          echo "installed_sha256=$GOT" >> "$LOG"
+          if [ -z "$WANT" ]; then guard "the build job did not publish patched-apk.sha256"; exit 1; fi
+          if [ "$WANT" != "$GOT" ]; then guard "APK is not the patched build ($GOT != $WANT)"; exit 1; fi
 
-          # 2. the scenarios
+          # 3. install
+          if ! adb install -r "$APK" >> "$LOG" 2>&1; then guard "adb install failed"; exit 1; fi
+          if ! adb shell pm list packages 2>/dev/null | grep -q weblock; then
+            guard "me.champdev.weblock is not installed"; exit 1
+          fi
+          adb shell dumpsys package me.champdev.weblock 2>/dev/null | grep -m1 version >> "$LOG" || true
+
+          # 4. scenarios
           set +e
-          export PATCHED_APK_SHA256="$WANT" INSTALLED_APK_SHA256="$GOT"
-          echo "hash check: want=$WANT got=$GOT" >> emulator-scenarios.log
-          BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs >> emulator-scenarios.log 2>&1
+          PATCHED_APK_SHA256="$WANT" INSTALLED_APK_SHA256="$GOT" BRIDGE_URL=http://10.0.2.2:8765 \
+            node tests/emulator/arena_emulator_scenarios.mjs >> "$LOG" 2>&1
           rc=$?
           set -e
-          cat emulator-scenarios.log
+          cat "$LOG"
           echo "scenario exit=$rc"
-          if [ "$rc" -ne 0 ]; then report "scenarios failed (exit $rc)"; exit "$rc"; fi
+          if [ "$rc" -ne 0 ]; then echo "::error title=emulator-scenarios::$(grep -aE 'FAIL|CRASHED|Error|\xe2\x9c\x97' "$LOG" | head -8 | tr '\n' '|' | cut -c1-1200)"; exit "$rc"; fi
 
-          # Success still has to be inspectable: publish WHAT passed, not just
-          # that the step exited 0. This is read back through the checks API.
-          summary=$(sed -n '/ARENA_EMULATOR_SUMMARY_BEGIN/,/ARENA_EMULATOR_SUMMARY_END/p' emulator-scenarios.log | grep -v ARENA_EMULATOR_SUMMARY | tr '\n' '|' | cut -c1-1200)
+          summary=$(sed -n '/ARENA_EMULATOR_SUMMARY_BEGIN/,/ARENA_EMULATOR_SUMMARY_END/p' "$LOG" | grep -v ARENA_EMULATOR_SUMMARY | tr '\n' '|' | cut -c1-1200)
           echo "::notice title=emulator-summary::${summary:-summary block missing}"
-          installed=$(adb shell dumpsys package me.champdev.weblock 2>/dev/null | grep -m1 versionName | tr -d '\r')
-          echo "::notice title=installed-apk::${installed:-unknown}"
+          echo "::notice title=apk-proven-patched::sha256=$GOT matches the patched build"
 
       - name: Emulator logs
         if: always()
