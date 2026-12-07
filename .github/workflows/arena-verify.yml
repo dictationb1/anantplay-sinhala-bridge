@@ -340,8 +340,11 @@ jobs:
         run: |
           mkdir -p apk
           cp "$RUNNER_TEMP"/app/*.apk apk/ 2>/dev/null || true
-          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* 2>/dev/null | sort -V | tail -1)
+          [ -x "$BT/aapt2" ] || BT=$(dirname "$(find "$ANDROID_HOME" -name aapt2 -type f 2>/dev/null | sort -V | tail -1)")
+          echo "build-tools: $BT"
           {
+            echo "=== build-tools: $BT"
             echo "=== what is being published"
             ls -la apk/
             echo "=== sha256"
@@ -351,7 +354,9 @@ jobs:
           } | tee apk-manifest.txt
           # HARD GATE: the published test APK must be the patched build
           if ! grep -q "versionName='2.28.0-patched'" apk-manifest.txt; then
-            echo "::error title=apk-not-patched::the staged test APK is not the patched build"; exit 1
+            echo "--- apk-manifest.txt"; cat apk-manifest.txt
+            echo "::error title=apk-not-patched::$(grep -a 'versionName' apk-manifest.txt | head -4 | tr '\n' '|' | cut -c1-900)"
+            exit 1
           fi
 
       - name: Upload APKs + logs
