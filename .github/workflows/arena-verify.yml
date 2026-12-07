@@ -627,7 +627,10 @@ jobs:
           echo "using APK: $APK" >> "$LOG"
 
           # 2. content proof: the installed file must BE the patched build
-          WANT=$(grep -h '^patched_sha256=' artifacts/android/patched-apk.sha256 2>/dev/null | cut -d= -f2)
+          HASHFILE=$(find artifacts -name 'patched-apk.sha256' | head -1)
+          echo "hashfile=${HASHFILE:-MISSING}" >> "$LOG"
+          WANT=""
+          if [ -n "$HASHFILE" ]; then WANT=$(grep -h '^patched_sha256=' "$HASHFILE" | cut -d= -f2); fi
           GOT=$(sha256sum "$APK" | cut -d' ' -f1)
           echo "wanted_patched_sha256=$WANT" >> "$LOG"
           echo "installed_sha256=$GOT" >> "$LOG"
