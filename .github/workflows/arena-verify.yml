@@ -474,18 +474,36 @@ jobs:
           echo "KVM: $(ls -l /dev/kvm 2>&1)"
           echo "accel: $("$SDKROOT/emulator/emulator" -accel-check 2>&1 | tail -3 || true)"
 
-          nohup "$SDKROOT/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
-            -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none \
-            -port 5554 > emulator.log 2>&1 &
-          # `adb wait-for-device` blocks FOREVER when the emulator never
-          # registers, which burned ~40 min of a previous run. Always bound it.
-          timeout 240 adb wait-for-device || fail "adb never saw a device within 240s"
-          booted=0
-          for i in $(seq 1 180); do
-            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; echo "booted after ${i} polls"; break; fi
-            sleep 2
-          done
-          [ "$booted" = "1" ] || fail "sys.boot_completed never became 1 within 360s"
+          start_emu() { # $1 = accel mode
+            nohup "$SDKROOT/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
+              -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none \
+              -accel "$1" -port 5554 >> emulator.log 2>&1 &
+          }
+          wait_boot() { # bounded; returns 0 as soon as the framework is up
+            timeout 240 adb wait-for-device || return 1
+            for i in $(seq 1 180); do
+              if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then
+                echo "booted after ${i} polls"; return 0
+              fi
+              sleep 2
+            done
+            return 1
+          }
+
+          : > emulator.log
+          echo "--- attempt 1: hardware acceleration (KVM)"
+          start_emu on
+          if wait_boot; then booted=1; else
+            booted=0
+            echo "--- attempt 1 failed; emulator.log:"; tail -30 emulator.log
+            adb kill-server 2>/dev/null || true
+            pkill -f 'qemu-system' 2>/dev/null || true
+            sleep 3
+            echo "--- attempt 2: software acceleration (slow but needs no KVM)"
+            start_emu off
+            if wait_boot; then booted=1; else booted=0; fi
+          fi
+          [ "$booted" = "1" ] || fail "sys.boot_completed never became 1 (hardware AND software accel)"
           adb shell input keyevent 82 || true
           adb shell settings put global window_animation_scale 0 || true
           adb shell settings put global transition_animation_scale 0 || true
@@ -514,11 +532,18 @@ jobs:
       - name: Emulator logs
         if: always()
         shell: bash
+        timeout-minutes: 5
         run: |
           SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           export PATH="$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"
-          adb -s emulator-5554 logcat -d > logcat-full.txt 2>/dev/null || adb logcat -d > logcat-full.txt 2>/dev/null || true
-          adb -s emulator-5554 exec-out screencap -p > final-screen.png 2>/dev/null || true
+          # every adb call is bounded: `adb logcat -d` blocks forever when the
+          # device never registered, which previously left the job spinning.
+          adb devices -l > devices.txt 2>&1 || true
+          timeout 60 adb logcat -d > logcat-full.txt 2>&1 || echo "(logcat unavailable)" >> logcat-full.txt
+          timeout 60 adb exec-out screencap -p > final-screen.png 2>/dev/null || true
+          echo "--- devices"; cat devices.txt
+          echo "--- emulator.log tail"; tail -40 emulator.log 2>/dev/null || true
+          echo "--- logcat tail"; tail -40 logcat-full.txt 2>/dev/null || true
           ls -la
 
       - name: Upload emulator artifacts
