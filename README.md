@@ -192,7 +192,7 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 | `lab/verify_worker_v5_e2e.mjs` | **v5 live lab**: manifest + listing + 202→200 ZWJ + v2.27.1 validators + SSRF + whisper + `/api/diag` (51 assertions) |
 | `lab/verify_worker_v4_e2e.mjs` · `verify_worker_v41_e2e.mjs` · `verify_worker_e2e.mjs` | the v4 / v4.1 / v3 live labs (27 / 35 / 30 assertions) |
 | `pr-patch/` | **six** `git apply --check`-verified patches against AnantPlay current HEAD (**v2.28.0**) — year-aware IMDb lookup, year-scoped remembered picks, subtitle-cache TTL, episode-parsing boundaries + the two existing ones. See `docs/ANANTPLAY_UPSTREAM_ISSUES.md` |
-| `tests/` | 16 files · **595 checks** (v5.2.1: includes `muse_regressions.test.js` — 79 assertions of the fixed Muse-blocking behavior) + 32 python (local server) + 5 python (CI workflow) |
+| `tests/` | 16 node suites · **614 checks** (`node tests/run-all.js`, executed) + 45 python (32 local-server, 13 CI-workflow) + 2 executed browser suites in CI (56 dashboard assertions, 23 HTTP-contract assertions) + 15 emulator assertions on a KVM runner |
 | `docs/` | `TROUBLESHOOTING.md` (**v5.2**), `ANANTPLAY_UPSTREAM_ISSUES.md` (**v5.2**), `RELEASE_REPORT_v5.1.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
 
 ## Security model (hardened baseline, re-verified)

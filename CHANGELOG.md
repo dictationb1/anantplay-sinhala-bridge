@@ -6,6 +6,39 @@ v5.1.0 or v5.2.0 inconsistently); `VERSIONING.md` defines what the numbers mean.
 The historical release reports under `docs/RELEASE_REPORT_*.md` describe the tree
 as it shipped at that tag and are not rewritten.
 
+## v5.2.1 (verification follow-up) — 2026-12-07
+
+Zero-trust verification of the v5.2.1 tree, done by re-running every gate and
+re-reading every claim. What the re-run actually caught, and the evidence for
+each fix is a green `.github/workflows/arena-verify.yml` run:
+
+- **Version truth was still broken.** `local-server/server.py` answered
+  `"version": "5.2.0"` in five literals while the Worker said `5.2.1`, and the
+  committed `package-lock.json` was still at `5.1.0` — the earlier "version"
+  suite only checked token-schema numbers, never the manifests. The server now
+  has one `PIPELINE_VERSION` constant, the lock file is synced, and
+  `tests/version.test.js` asserts package.json / package-lock root /
+  PIPELINE_VERSION / the local server / README / CHANGELOG all agree.
+- **The Python suite was RED while only Node counts were reported** (3 failures,
+  1 error — all this same drift). It is green now: 45 tests.
+- **A perfect Sinhala translation was rejected as "English-leaking".** SFX / CC /
+  music pass-through cues (`[GUNS COCKING]`, `♪ music ♪`, `(SIGHS)`) were
+  counted as leakage, so the owner saw "subtitles failed" for a correct
+  translation. Fixed narrowly: real English dialogue and bracketed *sentences*
+  still fail.
+- **`pipeline.test.js` was network-dependent.** One mock fell through to the
+  real internet, so on a runner with connectivity the real Cinemeta runtime made
+  a short fixture look truncated and the suite crashed. Unmocked URLs now throw;
+  the whole suite passes with all outbound traffic blocked.
+- **The verification workflow itself** (`arena-verify.yml`): bridge tests,
+  a real Chromium dashboard pass (desktop + mobile, both troubleshoot
+  downloads, console errors are failures), an unpatched-vs-patched Android
+  build, and a KVM emulator run that installs the patched APK and proves it by
+  `sha256` (upstream's `build.sh` ignores `VERSION_NAME`/`VERSION_CODE`, so the
+  APK cannot self-describe as patched).
+- The two owner-uploaded ZIPs at the repository root are removed from the
+  tracked tree; only `tests/fixtures/pack.zip` remains.
+
 ## v5.2.1 — 2026-12-07 (the Muse blocking-review fixes)
 
 Identity hardening, entry-selection truth, provider protocol strictness, timing
