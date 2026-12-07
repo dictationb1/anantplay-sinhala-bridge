@@ -75,7 +75,12 @@ function parseNumberedMulti(text) {
     const m = /^\s*(\d+)\s*\|\s?([\s\S]*)$/.exec(line);
     if (m) {
       const n = Number(m[1]);
-      if (!map.has(n)) { map.set(n, m[2].trim()); lastN = n; continue; }
+      // v5.2.1 (Muse D): a marker line whose number was ALREADY answered is an
+      // answer-shift protocol violation — never append it as a "continuation"
+      // (the old code glued duplicate markers and trailing explanations onto
+      // the previous cue). Fail the provider so the chain fails over.
+      if (map.has(n)) throw new ProviderError('protocol', 502, 'duplicate numbering in answer (item ' + n + ' twice) — answer shift');
+      map.set(n, m[2].trim()); lastN = n; continue;
     }
     if (lastN >= 0 && line.trim()) map.set(lastN, map.get(lastN) + '\n' + line.trim());
   }

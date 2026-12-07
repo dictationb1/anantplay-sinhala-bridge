@@ -242,7 +242,7 @@ async function diagBody(env, request, url) {
 function diagResponse(body, env, request) {
   let text = redactEnvSecrets(scrubSecrets(JSON.stringify(body)), env);
   if (request && request.headers) {
-    for (const h of ['X-SubDL-Key', 'X-Subsource-Key', 'X-Groq-Key', 'X-Gemini-Key']) {
+    for (const h of ['X-SubDL-Key', 'X-Subsource-Key', 'X-Groq-Key', 'X-Gemini-Key', 'X-Admin-Secret']) {
       const v = String(request.headers.get(h) || '').trim();
       if (v.length >= 8) text = text.split(v).join('[redacted]');
     }

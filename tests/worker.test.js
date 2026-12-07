@@ -3,7 +3,7 @@
 // Sinhala fixtures. Run: node tests/worker.test.js
 import { handleRequest, toCleanSrt, parseSrtCues, reassembleSrt, isGzip, isZip,
          zipEntries, pickBestEntry, isSubtitleEntry, entryRank, sha256Hex, catalogRoutes,
-         publishSrt } from '../worker/src/index.js';
+         publishSrt, getSrt } from '../worker/src/index.js';
 import { deflateRawSync, gzipSync, crc32 } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 
@@ -48,11 +48,20 @@ const UP_ZIP = 'https://dl.subdl.com/subtitle/12345.zip';
   check('body bytes match input (UTF-8 round-trip)', new TextEncoder().encode(text).length === new TextEncoder().encode(SINHALA_SRT).length);
   check('delivered .srt is BOM-less', text.charCodeAt(0) !== 0xfeff);
 
-  // SHA-256 dedupe: same content → same token, one KV write
+  // SHA-256 dedupe: same content → same token. v5.2.1 (Muse A): the DEFAULT
+  // is OVERWRITE — a corrected artifact must replace the old blob (the old
+  // keep-first default silently dropped corrections). keepFirst preserves the
+  // write-dedupe optimization where re-upload is pure waste.
   const kv2 = kvMock();
-  await publishSrt({ SUBS_KV: kv2 }, SINHALA_SRT);
-  await publishSrt({ SUBS_KV: kv2 }, SINHALA_SRT);
-  check('SHA-256 dedupe: identical content written once', kv2.puts === 1, kv2.puts + ' writes');
+  const p1 = await publishSrt({ SUBS_KV: kv2 }, SINHALA_SRT);
+  const p2 = await publishSrt({ SUBS_KV: kv2 }, SINHALA_SRT);
+  check('SHA-256 dedupe: identical content gets the same token', p1.token === p2.token, p1.token + ' vs ' + p2.token);
+  const kv3 = kvMock();
+  await publishSrt({ SUBS_KV: kv3 }, SINHALA_SRT, { keepFirst: true });
+  await publishSrt({ SUBS_KV: kv3 }, SINHALA_SRT, { keepFirst: true });
+  check('keepFirst: identical content written once', kv3.puts === 1, kv3.puts + ' writes');
+  await publishSrt({ SUBS_KV: kv2 }, 'CORRECTED ' + SINHALA_SRT, { token: p1.token, permanent: true });
+  check('default overwrite: a corrected blob REPLACES the old one', (await getSrt({ SUBS_KV: kv2 }, p1.token)).startsWith('CORRECTED'), 'correction contract');
 
   // unknown token → 404 (correct behavior), BUT the delivered real token never 404s
   const miss = await handleRequest(new Request('https://bridge.example/sub/0000000000000000.srt'), { SUBS_KV: kv });

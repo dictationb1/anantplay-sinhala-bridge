@@ -105,7 +105,9 @@ async function rateLimit(env, request, bucket, now) {
     const key = hourKey(bucket, now);
     let count = 0;
     if (env && env.SUBS_KV) {
-      const raw = await env.SUBS_KV.get(key).catch(() => null);
+      // NO inline .catch here (v5.2.1): a failed counter read must reach the
+      // fail-closed catch below, never read as "0" (that was a silent bypass)
+      const raw = await env.SUBS_KV.get(key);
       count = Number(raw) || 0;
     } else {
       count = Number(memCounters.get(key)) || 0;
@@ -117,7 +119,8 @@ async function rateLimit(env, request, bucket, now) {
       return { ok: false, remaining: 0, limit, retryAfterSec: retryAfterSec(now) };
     }
     if (env && env.SUBS_KV) {
-      await env.SUBS_KV.put(key, String(count), { expirationTtl: 7200 }).catch(() => {});
+      // a failed WRITE must throttle too — an uncounted request is a bypass
+      await env.SUBS_KV.put(key, String(count), { expirationTtl: 7200 });
     } else {
       memCounters.set(key, String(count));
     }

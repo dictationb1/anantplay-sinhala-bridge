@@ -325,7 +325,7 @@ function entryEpisodeEvidence(name) {
   m = /(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)/.exec(n);
   if (m) return { season: Number(m[1]), episodes: [Number(m[2])] };
   // "Season 2/E02.srt" — joint season + episode evidence across a path
-  m = /season[\s._\/\\*-]*(\d{1,2})(?!\d)[\s._\/\\*-]*e(?:p(?:isode)?[\s._\/\\*-]*)(\d{1,3})(?!\d)/i.exec(n);
+  m = /season[\s._\/\\*-]*(\d{1,2})(?!\d)[\s._\/\\*-]*e(?:p(?:isode)?)?[\s._\/\\*-]*(\d{1,3})(?!\d)/i.exec(n);
   if (m) return { season: Number(m[1]), episodes: [Number(m[2])] };
   // episode-only ("E02.srt" / "ep 2"): season unknown
   m = /(?:^|[\s._\/\\(\[-])e(?:p(?:isode)?)?[\s._\/\\*-]*(\d{1,3})(?!\d)(?![0-9a-z])/i.exec(n);
@@ -647,20 +647,29 @@ function cacheStore() {
   }
 }
 
-/** Publish a finished .srt.
+/**
+ * Publish a finished .srt.
  * opts.token — force the token (pipeline jobs use a deterministic jobId-derived token so
  *              the URL is known before the translation finishes; /sub/<token>.srt then
  *              answers 202 progress while the job is still running).
- * opts.permanent — write without TTL (finished jobs are the permanent cache). */
+ * opts.permanent — write without TTL (finished jobs are the permanent cache).
+ * opts.keepFirst — rare: keep an existing blob (ad-hoc minted tokens).
+ *
+ * v5.2.1 (Muse A): the DEFAULT is OVERWRITE. The v5.2 keep-first default
+ * silently DROPPED corrections (the old blob kept winning under the same
+ * token) and every call site had to remember `force`. A corrected artifact
+ * must replace the old one — that is the whole point of correcting it. The
+ * generation-hashed token scheme still gives corrected content its own NEW
+ * URL on top of this.
+ */
 async function publishSrt(env, text, opts) {
   const o = opts || {};
   const token = o.token || (await sha256Hex(text)).slice(0, TOKEN_LEN);
   const key = 'sub:' + token;
   const ttl = o.permanent ? undefined : TTL_SECONDS;
+  const keepFirst = !!o.keepFirst && !o.force;
   if (env && env.SUBS_KV) {
-    if (o.force) {
-      // v4.1 two-stage swap: OVERWRITE the blob under the SAME token (the
-      // cinema polish upgrades a published base-nmt .srt in place).
+    if (!keepFirst) {
       await env.SUBS_KV.put(key, text, ttl ? { expirationTtl: ttl } : undefined);
     } else {
       // metadata-only write refreshes TTL without re-uploading the blob
@@ -672,7 +681,7 @@ async function publishSrt(env, text, opts) {
     if (c) {
       const req = new Request(CACHE_STORE_ORIGIN + '/sub/' + token + '.srt');
       const hit = await c.match(req);
-      if (!hit || o.force) {
+      if (!hit || !keepFirst) {
         await c.put(req, new Response(text, {
           headers: { 'Content-Type': 'application/x-subrip; charset=utf-8', 'Cache-Control': 'public, max-age=' + (o.permanent ? 31536000 : TTL_SECONDS) },
         }));

@@ -42,8 +42,8 @@
  * Zero Node-only APIs.
  */
 
-import { parseSrtCues, getSrt } from './lib.js';
-import { PIPELINE_VERSION, SCHEMA_VER, getJob, langJobIdOf, metaOf, kvGet, kvPut, stremioSubtitleEntries } from './pipeline.js';
+import { parseSrtCues, getSrt, decodeV5Token } from './lib.js';
+import { PIPELINE_VERSION, SCHEMA_VER, TOKEN_SCHEMA_V, jobIsStale, getJob, langJobIdOf, metaOf, kvGet, kvPut, stremioSubtitleEntries } from './pipeline.js';
 import { searchHumanSubsCached } from './sources.js';
 import { cueStats } from './timing.js';
 import { ringEvents, scrubSecrets, redactEnvSecrets, recordEvent } from './ring.js';
@@ -71,7 +71,9 @@ async function jobSummary(env, type, imdb, season, episode, langCode) {
     error: job.error ? scrubSecrets(String(job.error)).slice(0, 200) : null,
     errorCode: job.errorCode || null,
     schemaVer: job.schemaVer || null,
-    stale: job.status === 'error' && (!job.schemaVer || Number(job.schemaVer) < SCHEMA_VER),
+    // v5.2.1 (Muse F): staleness is evaluated for EVERY status — a pre-bump
+    // done job is stale too (its artifact must not be trusted/served)
+    stale: jobIsStale(job),
   };
   if (job.timing) out.timing = job.timing;
   if (job.startedAt) {
@@ -81,18 +83,26 @@ async function jobSummary(env, type, imdb, season, episode, langCode) {
   }
   // the artifact's timing statistics (never its text)
   if (job.status === 'done' && job.siToken) {
+    // v5.2.1 (Muse F): the REAL token schema, decoded from the served token —
+    // never a claimed string. legacy 16-hex tokens say so honestly.
+    let tokenSchema = 'legacy 16-hex';
+    try {
+      const p = decodeV5Token(job.siToken);
+      if (p) tokenSchema = 'v' + String(p.v || '?') + (p.g ? ' gen=' + p.g : ' gen=none');
+    } catch (e) { /* keep the honest fallback */ }
     const text = await getSrt(env, job.siToken).catch(() => null);
     if (text) {
       const stats = cueStats(parseSrtCues(text));
       out.artifact = {
-        tokenSchema: 'v52-token (fresh URL — AnantPlay per-URL cache cannot hold the old file)',
+        tokenSchema,
+        schemaCurrent: String(tokenSchema).startsWith('v' + TOKEN_SCHEMA_V),
         cues: stats.count,
         firstCueSec: Math.round(stats.firstMs / 100) / 10,
         lastCueSec: Math.round(stats.lastMs / 100) / 10,
         densityPerMin: stats.densityPerMin,
       };
     } else {
-      out.artifact = { missing: true, note: 'the siToken artifact is not in KV (evicted or never written)' };
+      out.artifact = { missing: true, tokenSchema, note: 'the siToken artifact is not in KV (evicted or never written)' };
     }
   }
   return out;
@@ -128,7 +138,17 @@ function verdictOf(report) {
       ownerAction: 'request again with ?fresh=1 so the next-best candidate is chosen; if every source is off-cut, the intro-cut stream needs app-side timing (AnantPlay subtitle delay/SubSync).',
     };
   }
+  // v5.2.1 (Muse F): the INTEGRITY verdict must come BEFORE any app-side
+  // verdict — a done job with translation-integrity findings is a bridge/
+  // translation problem, never "the artifact is healthy".
   const integrity = jobs.filter((j) => j.integrity && (j.integrity.emptyRetried > 0));
+  if (integrity.length) {
+    return {
+      layer: 'translation',
+      evidence: 'integrity findings in the translation: ' + JSON.stringify(integrity.map((j) => j.integrity)),
+      ownerAction: 're-request with ?fresh=1; if it repeats, share this log — the provider chain log is included.',
+    };
+  }
   const translating = jobs.filter((j) => j.exists && j.status === 'translating');
   if (jobs.length && jobs.every((j) => !j.exists)) {
     return {
@@ -147,18 +167,21 @@ function verdictOf(report) {
   }
   const done = jobs.filter((j) => j.status === 'done');
   if (done.length) {
+    // v5.2.1 (Muse F): a MISSING artifact is a bridge problem — never call a
+    // job without its served file "healthy"
+    const broken = done.filter((j) => j.artifact && j.artifact.missing);
+    if (broken.length) {
+      return {
+        layer: 'bridge',
+        evidence: 'the done job\'s artifact is missing from storage (' + broken.map((j) => j.lang).join(', ') + ')',
+        ownerAction: 're-request with ?fresh=1 to republish the artifact; if it repeats, share this log with the bridge developer.',
+      };
+    }
     // healthy bridge artifact → the symptom is app-side
     return {
       layer: 'app-side',
-      evidence: 'the bridge artifact is healthy (' + done.map((j) => j.lang + ': ' + (j.quality || '?') + ', ' + (j.artifact ? j.artifact.cues + ' cues, last cue ' + j.artifact.lastCueSec + 's' : 'artifact missing')).join(' · ') + '). ' + (notes.length ? notes.join('; ') + '. ' : '') + ORIGIN_NOTE,
+      evidence: 'the bridge artifact checks pass (' + done.map((j) => j.lang + ': ' + (j.quality || '?') + ', ' + (j.artifact ? j.artifact.cues + ' cues, last cue ' + j.artifact.lastCueSec + 's, token ' + j.artifact.tokenSchema : 'artifact missing')).join(' · ') + '). ' + (notes.length ? notes.join('; ') + '. ' : '') + ORIGIN_NOTE,
       ownerAction: 'In AnantPlay: (1) clear the app subtitle cache (Settings → Storage/Cache or the Subs "clear cache" action) — the app caches downloads per URL FOREVER; (2) check the remembered pick/timing for this title (pick the subtitle manually once, and reset Timing to 0); (3) verify Auto subtitles = your language and the addon URL is the v5.2 bridge; (4) if desync persists on an intro-cut stream, use the player\'s Subtitle Timing/SubSync — the bridge cannot hear the stream.',
-    };
-  }
-  if (integrity.length) {
-    return {
-      layer: 'translation',
-      evidence: 'integrity retries happened: ' + JSON.stringify(integrity.map((j) => j.integrity)),
-      ownerAction: 're-request with ?fresh=1; if it repeats, share this log — the provider chain log is included.',
     };
   }
   return { layer: 'unknown', evidence: 'no decisive evidence — share this log with the bridge developer', ownerAction: 'capture the AnantPlay on-screen behaviour alongside this log' };
@@ -202,10 +225,16 @@ async function troubleshootReport(env, request, url) {
     }));
   } catch (e) { /* preview is best-effort */ }
 
+  // v5.2.1 (Muse F): PER-TITLE events — the global ring is filtered to events
+  // that actually reference this identity; nothing from other titles leaks in
+  const titleNeedle = [imdbIn, type + ':' + imdbIn, (type === 'series' ? 'series' : 'movie') + ':' + imdbIn];
+  const titleEvents = ringEvents()
+    .filter((e) => { const j = JSON.stringify(e); return titleNeedle.some((n) => j.indexOf(n) >= 0); })
+    .slice(0, 10);
   const report = {
     ok: true,
     generatedAt: new Date().toISOString(),
-    bridge: { version: PIPELINE_VERSION, schemaVer: SCHEMA_VER, tokenSchema: 'v52' },
+    bridge: { version: PIPELINE_VERSION, schemaVer: SCHEMA_VER, tokenSchema: 'v' + TOKEN_SCHEMA_V },
     identity: { type, imdb: imdbIn, season, episode },
     metadata: meta ? { title: meta.name, year: meta.year, runtimeMin: meta.runtime || 0 } : { resolved: false },
     search: {
@@ -222,70 +251,85 @@ async function troubleshootReport(env, request, url) {
         })),
         eng: (fleet.byLang.eng || []).slice(0, 3).map((r) => ({ provider: r.provider, ai: !!r.ai, identity: r.identity || null })),
       },
-      failedLegs: (fleet.failed || []).slice(0, 5),
-      decisionTrace: trace.slice(0, 40),
+      // v5.2.1: every free-text leg/trace string is scrubbed BEFORE it can be
+      // cached or rendered — the raw report object is as clean as its output
+      failedLegs: (fleet.failed || []).slice(0, 5).map((x) => scrubSecrets(String(x)).slice(0, 120)),
+      decisionTrace: trace.slice(0, 40).map((t) => ({
+        source: String(t.source || ''), decision: String(t.decision || ''),
+        detail: scrubSecrets(String(t.detail || '')).slice(0, 160),
+      })),
       episodeRule: season > 0 && episode > 0
         ? 'episode request: only episode-PROVEN rows are listed (season packs / unproven posts are omitted so the episode-exact auto-translation is the pick)'
         : 'not an episode request: no episode filter applied',
     },
     listingPreview,
     jobs,
-    recentEvents: ringEvents().slice(0, 10),
+    recentEvents: titleEvents.map((e) => ({
+      t: e.t, type: e.type, source: e.source, decision: e.decision,
+      detail: scrubSecrets(String(e.detail || '')).slice(0, 160),
+    })),
   };
   report.verdict = verdictOf(report);
   recordEvent('diag', 'troubleshoot', 'ok', null, 0, type + ' ' + imdbIn + ' → ' + report.verdict.layer);
   return report;
 }
 
-/** Render the report as shareable Markdown. */
+/**
+ * Render the report as shareable Markdown.
+ * v5.2.1 (Muse F): the RENDERER scrubs every dynamic string itself — a caller
+ * that builds a report object by hand (the dashboard preview, tests, another
+ * agent) can never leak a secret through this function. The endpoint scrubs
+ * AGAIN at the response boundary (defence in depth).
+ */
 function troubleshootMarkdown(r) {
-  if (!r || !r.ok) return '# Troubleshoot log\n\n' + ((r && r.error) || 'error');
+  const S = (x) => scrubSecrets(String(x === null || x === undefined ? '' : x));
+  if (!r || !r.ok) return '# Troubleshoot log\n\n' + S((r && r.error) || 'error');
   const L = [];
   L.push('# AnantPlay Sinhala Bridge — Troubleshoot Log');
   L.push('');
   L.push('- generated: ' + r.generatedAt + ' · bridge v' + r.bridge.version + ' (schema ' + r.bridge.schemaVer + ', token ' + r.bridge.tokenSchema + ')');
   L.push('- identity: ' + r.identity.type + ' ' + r.identity.imdb + (r.identity.season ? ' S' + r.identity.season + 'E' + r.identity.episode : ''));
-  L.push('- metadata: ' + (r.metadata.resolved === false ? 'not resolved' : r.metadata.title + ' (' + r.metadata.year + ', ' + r.metadata.runtimeMin + ' min)'));
+  L.push('- metadata: ' + (r.metadata.resolved === false ? 'not resolved' : S(r.metadata.title) + ' (' + S(r.metadata.year) + ', ' + S(r.metadata.runtimeMin) + ' min)'));
   L.push('');
   L.push('## Search decisions');
   L.push('- candidates: ' + r.search.sourcesConsidered.sin + ' Sinhala · ' + r.search.sourcesConsidered.tam + ' Tamil · ' + r.search.sourcesConsidered.eng + ' English');
   L.push('- ' + r.search.episodeRule);
-  if (r.search.failedLegs && r.search.failedLegs.length) L.push('- failed legs: ' + r.search.failedLegs.join(' | '));
+  if (r.search.failedLegs && r.search.failedLegs.length) L.push('- failed legs: ' + r.search.failedLegs.map(S).join(' | '));
   if (r.search.rows.sin.length) {
     L.push('');
     L.push('| source | tier | identity | episode | ai | forced | fps | release |');
     L.push('|---|---|---|---|---|---|---|---|');
     for (const row of r.search.rows.sin) {
-      L.push('| ' + row.provider + ' | ' + row.tier + ' | ' + (row.identity || '?') + ' | ' + (row.episodeGate || '-') + ' | ' + (row.ai ? 'yes' : 'no') + ' | ' + (row.forced ? 'yes' : 'no') + ' | ' + (row.fps || '-') + ' | ' + row.release + ' |');
+      L.push('| ' + S(row.provider) + ' | ' + S(row.tier) + ' | ' + S(row.identity || '?') + ' | ' + S(row.episodeGate || '-') + ' | ' + (row.ai ? 'yes' : 'no') + ' | ' + (row.forced ? 'yes' : 'no') + ' | ' + S(row.fps || '-') + ' | ' + S(row.release) + ' |');
     }
   }
   if (r.search.decisionTrace && r.search.decisionTrace.length) {
     L.push('');
     L.push('Decision trace (what the identity gates accepted/rejected):');
-    for (const t of r.search.decisionTrace.slice(0, 15)) L.push('- [' + t.source + ' ' + t.decision + '] ' + t.detail);
+    for (const t of r.search.decisionTrace.slice(0, 15)) L.push('- [' + S(t.source) + ' ' + S(t.decision) + '] ' + S(t.detail));
   }
   if (r.listingPreview) {
     L.push('');
     L.push('## Listing preview (what AnantPlay auto-picks is entry #1)');
-    r.listingPreview.forEach((e, i) => L.push((i + 1) + '. [' + e.lang + '] ' + e.fileName + (e.auto ? ' (auto-translated)' : '') + (e.ai ? ' (ai)' : '')));
+    r.listingPreview.forEach((e, i) => L.push((i + 1) + '. [' + S(e.lang) + '] ' + S(e.fileName) + (e.auto ? ' (auto-translated)' : '') + (e.ai ? ' (ai)' : '')));
   }
   L.push('');
   L.push('## Jobs');
   for (const k of ['si', 'ta']) {
     const j = r.jobs[k];
     if (!j || !j.exists) { L.push('- ' + k + ': no job yet'); continue; }
-    L.push('- ' + k + ': ' + j.status + (j.quality ? ' / ' + j.quality : '') + (j.provider ? ' via ' + j.provider : '') + (j.sourceLang ? ' (pivot ' + j.sourceLang + (j.pivotAi ? ', ai source' : '') + ')' : '') + (j.durationSec != null ? ' · ' + j.durationSec + 's (' + (j.withinAnantPlayBudget ? 'inside' : 'PAST') + ' the 35 s budget)' : ''));
-    if (j.error) L.push('  - error: ' + j.error);
-    if (j.timing) L.push('  - timing: ' + JSON.stringify(j.timing));
-    if (j.artifact) L.push('  - artifact: ' + JSON.stringify(j.artifact));
-    if (j.integrity) L.push('  - integrity: ' + JSON.stringify(j.integrity));
+    L.push('- ' + k + ': ' + S(j.status) + (j.quality ? ' / ' + S(j.quality) : '') + (j.provider ? ' via ' + S(j.provider) : '') + (j.sourceLang ? ' (pivot ' + S(j.sourceLang) + (j.pivotAi ? ', ai source' : '') + ')' : '') + (j.durationSec != null ? ' · ' + S(j.durationSec) + 's (' + (j.withinAnantPlayBudget ? 'inside' : 'PAST') + ' the 35 s budget)' : ''));
+    if (j.error) L.push('  - error: ' + S(j.error));
+    if (j.timing) L.push('  - timing: ' + S(JSON.stringify(j.timing)));
+    if (j.artifact) L.push('  - artifact: ' + S(JSON.stringify(j.artifact)));
+    if (j.integrity) L.push('  - integrity: ' + S(JSON.stringify(j.integrity)));
   }
   L.push('');
   L.push('## Verdict');
   L.push('**SUSPECTED LAYER: ' + r.verdict.layer + '**');
   L.push('');
-  L.push('- evidence: ' + r.verdict.evidence);
-  L.push('- what to do: ' + r.verdict.ownerAction);
+  L.push('- evidence: ' + S(r.verdict.evidence));
+  L.push('- what to do: ' + S(r.verdict.ownerAction));
   L.push('');
   L.push('_Privacy: no API keys, tokens, IPs or subtitle text appear in this log. It is safe to share with the AnantPlay developer or paste into another AI agent._');
   return L.join('\n');
@@ -312,11 +356,15 @@ async function troubleshootResponse(env, request, url, rateLimit) {
   if (!report) {
     report = await troubleshootReport(env, request, url);
     if (report.ok) {
-      await kvPut(env, cacheKey, JSON.stringify(report), 300).catch(() => {});
+      // v5.2.1 (Muse F): the cached copy is scrubbed at write time — a secret
+      // must never sit in a KV trouble: blob for 5 minutes
+      await kvPut(env, cacheKey, scrubSecrets(JSON.stringify(report)), 300).catch(() => {});
     }
   }
   const wantMd = url.searchParams.get('format') === 'md';
-  const text = wantMd ? troubleshootMarkdown(report) : redactEnvSecrets(scrubSecrets(JSON.stringify(report, null, 2)), env);
+  // v5.2.1 (Muse F): the MARKDOWN branch used to ship the report RAW (the
+  // F1 privacy leak). Both shapes now go through the same two scrubbers.
+  const text = redactEnvSecrets(scrubSecrets(wantMd ? troubleshootMarkdown(report) : JSON.stringify(report, null, 2)), env);
   return new Response(text, {
     status: report.ok ? 200 : 400,
     headers: {
