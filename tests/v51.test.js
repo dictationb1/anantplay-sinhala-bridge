@@ -602,11 +602,11 @@ test('Tab 4 UI: the E2E button + panel exist; the flow is textContent-only', asy
 });
 
 test('version: 5.1.0 everywhere the contract reads it', async () => {
-  assert.equal(PIPELINE_VERSION, '5.2.0');
+  assert.equal(PIPELINE_VERSION, '5.2.1');
   const m = manifestBody('https://x.example');
-  assert.equal(m.version, '5.2.0');
+  assert.equal(m.version, '5.2.1');
   const h = await (await handleRequest(new Request(ORIGIN + '/api/diag'), { SUBS_KV: kvMock() })).json();
-  assert.equal(h.version, '5.2.0');
+  assert.equal(h.version, '5.2.1');
   assert.ok(h.subrequests && typeof h.subrequests.used === 'number', 'the live subrequest budget is reported');
 });
 

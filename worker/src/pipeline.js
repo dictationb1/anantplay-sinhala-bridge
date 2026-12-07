@@ -57,7 +57,7 @@ import {
   applyTimingCorrection, consensusBaseChoice, tsMsOf,
 } from './timing.js';
 
-const PIPELINE_VERSION = '5.2.0';
+const PIPELINE_VERSION = '5.2.1';
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 const MIN_CUES = 8;                 // below this the file is not a real subtitle track
 const MAX_CUES = 6000;              // a 4-hour movie has ~4000 cues; refuse anything absurd

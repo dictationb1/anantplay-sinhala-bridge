@@ -38,8 +38,9 @@ npx wrangler secret put ADMIN_SECRET             # /api/diag + /api/guard-status
 | Wrong language shows up | Language is coerced from the DECODED token; check the entry identity via `/api/troubleshoot` (entry/episode gates). |
 
 ## Rate defaults (per hour)
-`search 30 · jobstart 30 (exhausted → 202+Retry-After+throttled:true) · fetch 30 ·
-troubleshoot 12 · publish 30 · icon 60 · 202-serves 60 · diag 30`.
+`jobstart 240 (exhausted → 202+Retry-After+throttled:true) · search 60 ·
+humantoken 120 · fetchsub 30 · subsdirect 12 · publish 30 · transcribe 4 ·
+troubleshoot 12 · probe 12`.
 Override with `RATE_<NAME>_PER_HOUR` env vars; `0` disables a bucket (dev only).
 `ADMIN_SECRET` requests bypass buckets but still write counter events.
 
