@@ -398,48 +398,72 @@ jobs:
           tail -40 bridge.log
           exit 1
 
-      - name: Boot emulator + install patched APK
-        uses: reactivecircus/android-emulator-runner@v2
-        with:
-          api-level: 33
-          target: google_apis
-          arch: x86_64
-          profile: pixel_5
-          disable-animations: true
-          emulator-options: >-
-            -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
-            -camera-back none -camera-front none
-          # The runner executes this with /usr/bin/sh -e. The `sh` here has no
-          # `[[ ]]`, so the boot wait is written with POSIX test and an explicit
-          # timeout; every step logs its own line so a failure is attributable.
-          script: |
-            echo "== waiting for the device"
-            adb wait-for-device
-            echo "== waiting for sys.boot_completed"
-            booted=0
-            for i in $(seq 1 300); do
-              if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; echo "booted after ${i}s"; break; fi
-              sleep 1
-            done
-            if [ "$booted" != "1" ]; then echo "::error title=boot::sys.boot_completed never became 1"; exit 1; fi
-            adb shell settings put global window_animation_scale 0 || true
-            adb shell settings put global transition_animation_scale 0 || true
-            echo "== installing the patched APK"
-            adb install -r artifacts/android/AnantPlay-Android-test.apk
-            echo "== installed packages"
-            adb shell pm list packages | grep weblock || { echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
-            echo "== running the scenarios"
-            # POSIX sh only: the bash pipe-status array is unavailable here, so
-            # write the log first and test the exit status separately.
-            BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs > "$GITHUB_WORKSPACE/emulator-scenarios.log" 2>&1
-            rc=$?
-            cat "$GITHUB_WORKSPACE/emulator-scenarios.log"
-            echo "scenario exit=$rc"
-            if [ "$rc" -ne 0 ]; then
-              detail=$(grep -aE 'FAIL|CRASHED|Error|✗' "$GITHUB_WORKSPACE/emulator-scenarios.log" | head -10 | tr '\n' '|' | cut -c1-1400)
-              echo "::error title=emulator-scenarios::${detail:-no detail captured}"
-              exit "$rc"
-            fi
+      # A third-party action hides its failure inside its own log (we saw a bare
+      # exit code 2 with no output). Driving the SDK directly keeps every step
+      # attributable, and each failure is re-emitted as an API-readable
+      # annotation because raw logs are not always retrievable.
+      - name: Create the AVD (system image pinned)
+        run: |
+          set -o pipefail 2>/dev/null || true
+          {
+            echo "sdkmanager: $(command -v sdkmanager || echo MISSING)"
+            echo "avdmanager: $(command -v avdmanager || echo MISSING)"
+            echo "emulator:   $(command -v emulator   || echo MISSING)"
+            echo "adb:        $(command -v adb        || echo MISSING)"
+            ls "$ANDROID_HOME/system-images" 2>/dev/null || echo "(no system-images yet)"
+          } | tee avd-setup.log
+          IMG="system-images;android-33;google_apis;x86_64"
+          if [ ! -d "$ANDROID_HOME/system-images/android-33/google_apis/x86_64" ]; then
+            yes | sdkmanager --licenses > /dev/null 2>&1 || true
+            sdkmanager "$IMG" >> avd-setup.log 2>&1 || {
+              echo "::error title=avd-image::sdkmanager could not install $IMG"; tail -20 avd-setup.log; exit 1; }
+          fi
+          echo no | avdmanager create avd -n ci33 -k "$IMG" -d pixel_5 --force >> avd-setup.log 2>&1 || {
+            echo "::error title=avd-create::avdmanager could not create the AVD"; tail -20 avd-setup.log; exit 1; }
+          cat avd-setup.log
+
+      - name: Boot the emulator (KVM) and wait for sys.boot_completed
+        run: |
+          echo "gpu: swiftshader_indirect; KVM: $(ls -l /dev/kvm 2>&1)"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none \
+            -accel on -port 5554 > emulator.log 2>&1 &
+          adb wait-for-device || true
+          booted=0
+          for i in $(seq 1 300); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; echo "booted after ${i}s"; break; fi
+            sleep 2
+          done
+          if [ "$booted" != "1" ]; then
+            echo "::error title=boot::sys.boot_completed never became 1 after 600s"
+            tail -40 emulator.log
+            exit 1
+          fi
+          adb shell input keyevent 82 || true
+          adb shell settings put global window_animation_scale 0 || true
+          adb shell settings put global transition_animation_scale 0 || true
+
+      - name: Install the patched APK and run the bridge scenarios
+        run: |
+          adb install -r artifacts/android/AnantPlay-Android-test.apk 2>&1 | tee -a emulator-scenarios.log
+          adb shell pm list packages | grep weblock || {
+            echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
+          BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs > emulator-scenarios.log 2>&1
+          rc=$?
+          cat emulator-scenarios.log
+          echo "scenario exit=$rc"
+          if [ "$rc" -ne 0 ]; then
+            detail=$(grep -aE 'FAIL|CRASHED|Error|✗' emulator-scenarios.log | head -10 | tr '\n' '|' | cut -c1-1400)
+            echo "::error title=emulator-scenarios::${detail:-no detail captured}"
+            exit "$rc"
+          fi
+
+      - name: Emulator logs
+        if: always()
+        run: |
+          adb -s emulator-5554 logcat -d > logcat-full.txt 2>/dev/null || adb logcat -d > logcat-full.txt 2>/dev/null || true
+          adb -s emulator-5554 exec-out screencap -p > final-screen.png 2>/dev/null || true
+          ls -la
 
       - name: Upload emulator artifacts
         if: always()
@@ -449,6 +473,10 @@ jobs:
           path: |
             artifacts/emulator/
             emulator-scenarios.log
+            emulator.log
+            avd-setup.log
+            logcat-full.txt
+            final-screen.png
             bridge.log
           if-no-files-found: warn
           retention-days: 14

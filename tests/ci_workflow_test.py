@@ -167,16 +167,20 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         self.assertIn("generated-artifact", text)
 
     def test_17_emulator_script_is_posix_sh(self):
-        """reactivecircus/android-emulator-runner runs `script:` with /usr/bin/sh.
+        """Every emulator shell block runs under /usr/bin/sh.
         A bashism there fails as a bare exit code 2 with no output (which is
         exactly how the first emulator run died)."""
         import yaml
         doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
-        step = next(s for s in doc["jobs"]["android-emulator"]["steps"]
-                    if "Boot emulator" in s.get("name", ""))
-        script = step["with"]["script"]
+        steps = doc["jobs"]["android-emulator"]["steps"]
+        boot = next(s for s in steps if "Boot the emulator" in s.get("name", ""))
+        scnearios = next(s for s in steps if "run the bridge scenarios" in s.get("name", ""))
+        script = boot["run"] + "\n" + scnearios["run"]
         for bashism in ("PIPESTATUS", "[[ ", "]]", "set -o pipefail", "${BASH_SOURCE"):
             self.assertNotIn(bashism, script, bashism)
         # the scenario step must produce a log the upload step can collect
         self.assertIn("emulator-scenarios.log", script)
+        # the emulator step must not depend on a third-party action's opaque log
+        joined = ARENA.read_text(encoding="utf-8")
+        self.assertNotIn("android-emulator-runner", joined)
         self.assertIn("emulator-scenarios.log", ARENA.read_text(encoding="utf-8"))
