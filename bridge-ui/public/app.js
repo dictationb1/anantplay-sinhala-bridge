@@ -89,7 +89,7 @@
       clearList(list);
       if (!j.ok) { $('statusMsg').textContent = 'තත්ත්වය කියවිය නොහැකි විය — worker නොනැවතී / status unavailable'; return; }
       kvRow(list, 'Version', j.version);
-      kvRow(list, 'Storage', j.storage === 'kv' ? 'Cloudflare KV (permanent cache)'
+      kvRow(list, 'Storage', j.storage === 'kv' ? 'Cloudflare KV (24 h TTL · corrections overwrite · generation URLs)'
         : (j.storage === 'local-disk' ? 'Local disk (zero-cloud LAN server)' : 'Cache API + memory (bind SUBS_KV!)'), j.storage === 'kv' || j.storage === 'local-disk');
       kvRow(list, 'Sinhala chain', (j.translationChain || []).join(' → ') || 'none configured');
       kvRow(list, 'Pivot order (no English anywhere)', (j.pivotOrder || []).join(', '));
@@ -372,7 +372,7 @@
     var st = $('diagStatus');
     clearList(st);
     kvRow(st, 'Bridge version', 'v' + j.version + ' · ' + (j.generatedAt || ''), true);
-    kvRow(st, 'Storage', j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (permanent cache)' : 'cache+memory — bind SUBS_KV!', !!(j.runtime && j.runtime.kvBound));
+    kvRow(st, 'Storage', j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (24 h TTL · corrections overwrite)' : 'cache+memory — bind SUBS_KV!', !!(j.runtime && j.runtime.kvBound));
     kvRow(st, 'Workers AI [ai] binding', j.runtime && j.runtime.aiBound ? 'bound ✓' : 'not bound (optional)', !!(j.runtime && j.runtime.aiBound));
     kvRow(st, 'Sinhala chain', ((j.translation && j.translation.chainSi) || []).join(' → ') || 'none configured');
     kvRow(st, 'Tamil chain', ((j.translation && j.translation.chainTa) || []).join(' → ') || 'none configured');
@@ -470,7 +470,7 @@
     L.push('');
     L.push('- Generated: ' + (j.generatedAt || new Date().toISOString()));
     L.push('- Bridge: v' + j.version + ' · ' + location.origin);
-    L.push('- Storage: ' + (j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (permanent cache)' : 'cache+memory ⚠ (SUBS_KV NOT bound — bind it)'));
+    L.push('- Storage: ' + (j.runtime && j.runtime.kvBound ? 'Cloudflare KV bound ✓ (24 h TTL · corrections overwrite)' : 'cache+memory ⚠ (SUBS_KV NOT bound — bind it)'));
     L.push('- Workers AI [ai] binding: ' + (j.runtime && j.runtime.aiBound ? 'yes' : 'no'));
     L.push('- Sinhala chain: ' + (((j.translation && j.translation.chainSi) || []).join(' → ') || 'none configured'));
     L.push('- Tamil chain: ' + (((j.translation && j.translation.chainTa) || []).join(' → ') || 'none configured'));

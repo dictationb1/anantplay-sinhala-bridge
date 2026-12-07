@@ -9,7 +9,7 @@
 <body>
 <header>
   <h1>සිංහල · தமிழ் උපසිරැසි පාලම</h1>
-  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5.2 — one URL, every device, Official AnantPlay unmodified</p>
+  <p class="sub">AnantPlay Sinhala/Tamil Subtitle Bridge v5.2.1 — one URL, every device, Official AnantPlay unmodified</p>
   <nav id="tabs" aria-label="sections">
     <button id="tabSetup" class="tab active" type="button">1 · සැකසුම · Setup</button>
     <button id="tabPre" class="tab" type="button">2 · පෙර-පරිවර්තනය · Pre-translate</button>
@@ -72,7 +72,7 @@
   <section class="card">
     <h2>චිත්‍රපටිය පෙරමග් පරිවර්තනය · Pre-warm a movie / series</h2>
     <p class="hint">Search by title or IMDb id — the bridge resolves it (Cinemeta), then pre-translates
-      Sinhala <b>and</b> Tamil into the permanent cache. When you open the movie in AnantPlay later, the
+      Sinhala <b>and</b> Tamil into the bridge cache (24 h TTL; a later correction overwrites it and rotates the URL). When you open the movie in AnantPlay later, the
       subtitles are already warm (&lt; 50 ms for every user, forever).</p>
     <div class="grid">
       <label>නම / IMDb (Title or IMDb id)
@@ -152,7 +152,7 @@
 <!-- ── Tab 4: Troubleshoot & Report (the 1-tap diagnostic log) ─────────── -->
 <main id="diagPane" class="pane" hidden>
   <section class="card">
-    <h2>ගැටලුව තිබෙන චිත්‍රපටයේ ලොගය · Per-title Troubleshoot Log (v5.2)</h2>
+    <h2>ගැටලුව තිබෙන චිත්‍රපටයේ ලොගය · Per-title Troubleshoot Log (v5.2.1)</h2>
     <p class="hint">ONE privacy-scrubbed log per problem title: what identity was received, which sources
       were considered/rejected and why, which file was chosen, its timing statistics, translation
       integrity, and a <b>suspected-layer verdict</b> (bridge / source file / translation / app-side).
