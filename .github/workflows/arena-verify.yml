@@ -409,14 +409,36 @@ jobs:
           emulator-options: >-
             -no-window -no-audio -no-boot-anim -gpu swiftshader_indirect
             -camera-back none -camera-front none
+          # The runner executes this with /usr/bin/sh -e. The `sh` here has no
+          # `[[ ]]`, so the boot wait is written with POSIX test and an explicit
+          # timeout; every step logs its own line so a failure is attributable.
           script: |
-            set -e
+            echo "== waiting for the device"
             adb wait-for-device
-            adb shell 'while [[ -z $(getprop sys.boot_completed) ]]; do sleep 1; done'
-            adb install -r artifacts/android/AnantPlay-Android-test.apk
-            adb shell pm list packages | grep weblock
+            echo "== waiting for sys.boot_completed"
+            booted=0
+            for i in $(seq 1 300); do
+              if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; echo "booted after ${i}s"; break; fi
+              sleep 1
+            done
+            if [ "$booted" != "1" ]; then echo "::error title=boot::sys.boot_completed never became 1"; exit 1; fi
             adb shell settings put global window_animation_scale 0 || true
-            BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs
+            adb shell settings put global transition_animation_scale 0 || true
+            echo "== installing the patched APK"
+            adb install -r artifacts/android/AnantPlay-Android-test.apk
+            echo "== installed packages"
+            adb shell pm list packages | grep weblock || { echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
+            echo "== running the scenarios"
+            set +e
+            BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs 2>&1 | tee "$GITHUB_WORKSPACE/emulator-scenarios.log"
+            rc=${PIPESTATUS[0]}
+            set -e
+            echo "scenario exit=$rc"
+            if [ "$rc" -ne 0 ]; then
+              detail=$(grep -aE 'FAIL|CRASHED|Error|✗' "$GITHUB_WORKSPACE/emulator-scenarios.log" | head -10 | tr '\n' '|' | cut -c1-1400)
+              echo "::error title=emulator-scenarios::${detail:-no detail captured}"
+              exit "$rc"
+            fi
 
       - name: Upload emulator artifacts
         if: always()
@@ -425,6 +447,7 @@ jobs:
           name: emulator-artifacts
           path: |
             artifacts/emulator/
+            emulator-scenarios.log
             bridge.log
           if-no-files-found: warn
           retention-days: 14
