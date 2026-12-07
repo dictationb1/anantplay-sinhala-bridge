@@ -429,7 +429,8 @@ jobs:
             echo "== installed packages"
             adb shell pm list packages | grep weblock || { echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
             echo "== running the scenarios"
-            # POSIX sh only: no PIPESTATUS (bash-only). Write the log, then test separately.
+            # POSIX sh only: the bash pipe-status array is unavailable here, so
+            # write the log first and test the exit status separately.
             BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs > "$GITHUB_WORKSPACE/emulator-scenarios.log" 2>&1
             rc=$?
             cat "$GITHUB_WORKSPACE/emulator-scenarios.log"
