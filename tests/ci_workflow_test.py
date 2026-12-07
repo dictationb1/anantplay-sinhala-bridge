@@ -147,7 +147,10 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         text = ARENA.read_text(encoding="utf-8")
         # the emulator job must consume the build job's artifact and install it
         self.assertIn("needs: android-build", text)
-        self.assertIn("adb install -r artifacts/android/AnantPlay-Android-test.apk", text)
+        # the emulator must install a PATCHED TEST build; the exact path is
+        # located at run time (upload-artifact layouts are not worth guessing)
+        self.assertIn("adb install -r \"$APK\"", text)
+        self.assertIn("AnantPlay-Android-test.apk", text)
         self.assertIn("tests/emulator/arena_emulator_scenarios.mjs", text)
 
     def test_15_build_job_applies_all_six_patches(self):
