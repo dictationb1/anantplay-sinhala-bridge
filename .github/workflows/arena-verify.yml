@@ -333,8 +333,13 @@ jobs:
       # build's own key. Its dex also round-trips through dexdump, which is a
       # direct check that the patched code is inside.
       - name: Build PATCHED PROOF APK (explicitly stamped, dex-verified)
+        shell: bash
         run: |
+          trap 'rc=$?; [ "$rc" -ne 0 ] && echo "::error title=proof-apk::proof step failed rc=$rc at line $LINENO"' EXIT
+          set -x
           cd "$RUNNER_TEMP/app"
+          ls -la build/ | head -20
+          ls -la build/me 2>/dev/null | head -5 || echo "(no build/me)"
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           JAR=$ANDROID_HOME/platforms/android-34/android.jar
           $BT/aapt2 link -o build/proof.apk -I "$JAR" --manifest build/AndroidManifest-android-test.xml \
