@@ -60,7 +60,13 @@ async function main() {
   check('patched APK is installed', pkgs.includes('package:' + PKG), PKG);
   const dump = adbShell(`dumpsys package ${PKG}`);
   const verName = (/versionName=(\S+)/.exec(dump) || [])[1];
-  check('installed build is the patched 2.28.0 build', /2\.28\.0/.test(verName || ''), verName);
+  // STRICT: the build job stamps the patched APK `2.28.0-patched` and the
+  // baseline `2.28.0-unpatched`. A lenient /2\.28\.0/ match passed while the
+  // UNPATCHED apk was installed — exactly the kind of green-but-meaningless
+  // assertion this whole workflow exists to prevent.
+  check('the INSTALLED build is the patched one (2.28.0-patched)', /patched/.test(verName || '') && !/unpatched/.test(verName || ''), verName);
+  const verCode = (/versionCode=(\d+)/.exec(dump) || [])[1];
+  check('installed versionCode is present', !!verCode, verCode);
   // the TEST_EXPORT build must be debuggable, which is what allows run-as below
   check('test build is debuggable (run-as works)', (() => {
     try { return adbShell(`run-as ${PKG} id`).includes('uid='); } catch (e) { return false; }

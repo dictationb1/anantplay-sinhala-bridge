@@ -335,13 +335,24 @@ jobs:
           unzip -p AnantPlay-Android-test.apk classes.dex > "$RUNNER_TEMP/c.dex"
           strings "$RUNNER_TEMP/c.dex" | grep -c 'imdbFor' | tee -a "$GITHUB_WORKSPACE/build-patched.log"
 
-      - name: Stage the APKs (deterministic artifact layout)
+      - name: Stage the APKs (deterministic artifact layout, proven contents)
         if: always()
         run: |
           mkdir -p apk
           cp "$RUNNER_TEMP"/app/*.apk apk/ 2>/dev/null || true
-          # record exactly what is being published
-          ls -la apk/ | tee apk-manifest.txt
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          {
+            echo "=== what is being published"
+            ls -la apk/
+            echo "=== sha256"
+            sha256sum apk/*.apk 2>/dev/null || true
+            echo "=== badging (version name is how the emulator proves PATCHED)"
+            for f in apk/*.apk; do echo "--- $f"; "$BT/aapt2" dump badging "$f" 2>/dev/null | head -2; done
+          } | tee apk-manifest.txt
+          # HARD GATE: the published test APK must be the patched build
+          if ! grep -q "versionName='2.28.0-patched'" apk-manifest.txt; then
+            echo "::error title=apk-not-patched::the staged test APK is not the patched build"; exit 1
+          fi
 
       - name: Upload APKs + logs
         if: always()
@@ -557,6 +568,9 @@ jobs:
             report "no .apk in the downloaded artifact"; find artifacts -type f | head -20 >> emulator-scenarios.log; exit 1
           fi
           echo "using APK: $APK" >> emulator-scenarios.log
+          sha256sum "$APK" >> emulator-scenarios.log 2>&1 || true
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/aapt2" dump badging "$APK" 2>/dev/null | head -2 >> emulator-scenarios.log || true
           if ! adb install -r "$APK" >> emulator-scenarios.log 2>&1; then
             report "adb install failed"; tail -30 emulator-scenarios.log; exit 1
           fi
