@@ -360,6 +360,11 @@ jobs:
     env:
       ANDROID_HOME: /usr/local/lib/android/sdk
       JAVA_HOME: /usr/lib/jvm/temurin-17-jdk-amd64
+      # One pinned AVD home: avdmanager and the emulator resolve AVDs through
+      # $ANDROID_AVD_HOME first, and the step shells differ (HOME was set but the
+      # emulator looked at $HOME/.android/avd and found nothing — "Unknown AVD
+      # name [ci33]"). Pinning removes the ambiguity entirely.
+      ANDROID_AVD_HOME: ${{ github.workspace }}/.android-avd
     steps:
       - uses: actions/checkout@v4
 
@@ -450,9 +455,13 @@ jobs:
           [ -n "$pick" ] || { echo "no usable x86_64 system image" >> "$LOG"; exit 1; }
           echo "PICKED $pick" >> "$LOG"
 
+          mkdir -p "$ANDROID_AVD_HOME"
           echo no | avdmanager create avd -n ci33 -k "$pick" -d pixel_5 --force >> "$LOG" 2>&1 || exit 1
-          avdmanager list avd 2>/dev/null | grep -q ci33 || { echo "ci33 not created" >> "$LOG"; exit 1; }
-          echo "AVD ci33 ready" >> "$LOG"
+          # prove the AVD is where the emulator will look
+          ls -la "$ANDROID_AVD_HOME" >> "$LOG" 2>&1 || true
+          [ -f "$ANDROID_AVD_HOME/ci33.ini" ] || cp "$HOME/.android/avd/ci33.ini" "$ANDROID_AVD_HOME/" 2>/dev/null || true
+          [ -f "$ANDROID_AVD_HOME/ci33.ini" ] || { echo "ci33.ini missing from $ANDROID_AVD_HOME" >> "$LOG"; find "$HOME/.android" -name 'ci33*' >> "$LOG" 2>&1; exit 1; }
+          echo "AVD ci33 ready at $ANDROID_AVD_HOME" >> "$LOG"
           tail -6 "$LOG"
 
       - name: Boot the emulator (KVM) and wait for sys.boot_completed
@@ -474,6 +483,10 @@ jobs:
             exit 1
           }
           echo "adb=$(command -v adb) emulator=$(command -v emulator)"
+          echo "ANDROID_AVD_HOME=$ANDROID_AVD_HOME"
+          ls -la "$ANDROID_AVD_HOME" || true
+          "$SDKROOT/emulator/emulator" -list-avds || true
+          "$SDKROOT/emulator/emulator" -list-avds | grep -qx ci33 || fail "the emulator does not see AVD ci33"
           echo "KVM: $(ls -l /dev/kvm 2>&1)"
           echo "accel: $("$SDKROOT/emulator/emulator" -accel-check 2>&1 | tail -3 || true)"
 
