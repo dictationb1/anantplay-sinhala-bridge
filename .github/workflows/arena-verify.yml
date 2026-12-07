@@ -55,7 +55,17 @@ jobs:
         run: npm run syntax
 
       - name: Node suite (node tests/run-all.js)
-        run: node tests/run-all.js
+        run: |
+          set +e
+          node tests/run-all.js 2>&1 | tee node-suite.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            # make the failing assertions readable through the API (the raw log
+            # blob host is not always reachable from a restricted client)
+            echo "::error title=node-suite::$(grep '✗' node-suite.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            exit "$rc"
+          fi
 
       - name: Python suite (real-HTTP local server + CI-workflow validation)
         run: |
@@ -109,20 +119,49 @@ jobs:
       # The labs boot the REAL workerd locally and point every provider at a
       # loopback mock. They are offline-safe, so they are a hard gate here.
       - name: Lab — v4 zero-429
-        run: node lab/verify_worker_v4_e2e.mjs
+        run: |
+          set +e
+          node lab/verify_worker_v4_e2e.mjs 2>&1 | tee lab-v4.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=lab-v4::$(grep -E '✗|CRASHED|Error' lab-v4.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            exit "$rc"
+          fi
 
       - name: Lab — v4.1 multi-language + translate-pa
-        run: node lab/verify_worker_v41_e2e.mjs
+        run: |
+          set +e
+          node lab/verify_worker_v41_e2e.mjs 2>&1 | tee lab-v41.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=lab-v41::$(grep -E '✗|CRASHED|Error' lab-v41.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            exit "$rc"
+          fi
 
       - name: Lab — v5 one-URL contract
-        run: node lab/verify_worker_v5_e2e.mjs
+        run: |
+          set +e
+          node lab/verify_worker_v5_e2e.mjs 2>&1 | tee lab-v5.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=lab-v5::$(grep -E '✗|CRASHED|Error' lab-v5.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            exit "$rc"
+          fi
 
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: bridge-tests-logs
-          path: wrangler-dry-run.log
+          path: |
+            wrangler-dry-run.log
+            node-suite.log
+            lab-v4.log
+            lab-v41.log
+            lab-v5.log
           if-no-files-found: ignore
           retention-days: 14
 
