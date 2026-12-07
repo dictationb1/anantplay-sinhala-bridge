@@ -54,6 +54,19 @@ jobs:
       - name: Syntax gates
         run: npm run syntax
 
+      - name: Environment probe (recorded as evidence)
+        run: |
+          {
+            echo "node: $(node --version)  npm: $(npm --version)"
+            echo "python: $(python3 --version)"
+            echo "os: $(uname -a)"
+            echo "locale: LANG=$LANG LC_ALL=$LC_ALL"
+            echo "tz: $(date +'%Z %z')  now: $(date -u +%FT%TZ)"
+            echo "cwd: $(pwd)"
+            echo "node_modules: $(ls node_modules | wc -l) entries"
+            node -e "console.log('icu:', process.config.variables.icu_small ? 'small' : 'full', '| locale:', Intl.DateTimeFormat().resolvedOptions().locale)"
+          } | tee env-probe.txt
+
       - name: Node suite (node tests/run-all.js)
         run: |
           set +e
@@ -63,7 +76,8 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             # make the failing assertions readable through the API (the raw log
             # blob host is not always reachable from a restricted client)
-            echo "::error title=node-suite::$(grep '✗' node-suite.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            detail=$(grep -aE 'FAIL|CUTE|NO-SUMMARY' node-suite.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=node-suite::${detail:-no detail captured (see the uploaded artifact)}";
             exit "$rc"
           fi
 
@@ -125,7 +139,8 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            echo "::error title=lab-v4::$(grep -E '✗|CRASHED|Error' lab-v4.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            detail=$(grep -aE 'FAIL|CRASHED|Error' lab-v4.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=lab-v4::${detail:-no detail captured (see the uploaded artifact)}"
             exit "$rc"
           fi
 
@@ -136,7 +151,8 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            echo "::error title=lab-v41::$(grep -E '✗|CRASHED|Error' lab-v41.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            detail=$(grep -aE 'FAIL|CRASHED|Error' lab-v41.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=lab-v41::${detail:-no detail captured (see the uploaded artifact)}"
             exit "$rc"
           fi
 
@@ -147,7 +163,8 @@ jobs:
           rc=${PIPESTATUS[0]}
           set -e
           if [ "$rc" -ne 0 ]; then
-            echo "::error title=lab-v5::$(grep -E '✗|CRASHED|Error' lab-v5.log | head -5 | tr '\n' '|' | cut -c1-900)"
+            detail=$(grep -aE 'FAIL|CRASHED|Error' lab-v5.log | head -8 | tr '\n' '|' | cut -c1-900)
+            echo "::error title=lab-v5::${detail:-no detail captured (see the uploaded artifact)}"
             exit "$rc"
           fi
 
@@ -158,6 +175,7 @@ jobs:
           name: bridge-tests-logs
           path: |
             wrangler-dry-run.log
+            env-probe.txt
             node-suite.log
             lab-v4.log
             lab-v41.log
