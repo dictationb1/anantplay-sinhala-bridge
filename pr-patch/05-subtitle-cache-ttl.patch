@@ -1,0 +1,33 @@
+From: AnantPlay Sinhala Bridge <bridge@anantplay-si-subs>
+Subject: [PATCH 05/6] subtitle-cache-ttl
+
+SubFetch caches downloads per URL forever (no TTL, no invalidation). This adds
+an optional ttlMs parameter: an entry older than the TTL falls through to a
+fresh download that overwrites it. The existing call sites keep the old
+behaviour; the player can opt in with e.g. 14 days.
+---
+
+--- a/src/me/champdev/weblock/SubFetch.java	2026-12-07 08:38:52.961382340 +0000
++++ b/src/me/champdev/weblock/SubFetch.java	2026-12-07 08:41:25.523860697 +0000
+@@ -39,10 +39,20 @@
+ 
+     /** For an episode (season, episode > 0) a zip holding a whole season gives that episode's file, never another one. */
+     static Fetched fetch(SubOs.Http http, String url, String encodingHint, String lang, File dir, int season, int episode) throws IOException {
++        return fetch(http, url, encodingHint, lang, dir, season, episode, 0);
++    }
++
++    /**
++     * Cache entries expire: a fixed URL whose file was fixed upstream (a bridge
++     * re-translation, a corrected upload) must not be served forever. Entries
++     * older than {@code ttlMs} revalidate (the fresh download replaces them).
++     * {@code ttlMs <= 0} keeps the old permanent-cache behaviour.
++     */
++    static Fetched fetch(SubOs.Http http, String url, String encodingHint, String lang, File dir, int season, int episode, long ttlMs) throws IOException {
+         String key = sha1(episode > 0 ? url + "#" + season + "x" + episode : url);
+         for (String e : new String[]{"srt", "ass", "vtt"}) {
+             File f = new File(dir, key + "." + e);
+-            if (f.length() > 0) return result(f, e, "UTF-8");
++            if (f.length() > 0 && (ttlMs <= 0 || System.currentTimeMillis() - f.lastModified() < ttlMs)) return result(f, e, "UTF-8");
+         }
+         byte[] b;
+         try (InputStream in = http.open(url)) {

@@ -698,6 +698,74 @@
     else loadDiag(null).then(function (j) { if (j) finish(j); });
   });
 
+  // ── v5.2: the per-title troubleshoot log (GET /api/troubleshoot) ──────────
+  var lastTroubleMd = '';
+  function tsQuery() {
+    var imdb = ($('tsImdb').value || '').trim();
+    var type = $('tsType').value === 'series' ? 'series' : 'movie';
+    var s = parseInt($('tsSeason').value, 10) || 0;
+    var e = parseInt($('tsEpisode').value, 10) || 0;
+    var qs = '?imdb=' + encodeURIComponent(imdb) + '&type=' + type + (s ? '&season=' + s : '') + (e ? '&episode=' + e : '');
+    return { imdb: imdb, qs: qs };
+  }
+  function fetchTroubleMarkdown() {
+    var q = tsQuery();
+    if (!q.imdb) { $('tsMsg').textContent = 'IMDb id එකක් ලියන්න (Tab 2 හි Resolve එකෙන්) · enter an IMDb id (resolve a title in Tab 2 first)'; return Promise.resolve(null); }
+    $('tsMsg').textContent = 'ලොගය සාදමින්… · building the per-title log…';
+    return fetch('/api/troubleshoot' + q.qs + '&format=md', { headers: { 'Accept': 'text/markdown' } })
+      .then(function (r) { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+      .then(function (md) {
+        lastTroubleMd = md;
+        $('tsOut').value = md;
+        $('tsMsg').textContent = 'සම්පූර්ණයි · log ready — copy or download it below';
+        var m = /\*\*SUSPECTED LAYER: (.+?)\*\*/.exec(md);
+        var v = $('tsVerdict');
+        if (m) { v.hidden = false; v.textContent = 'Suspected layer: ' + m[1] + ' — see the log below for evidence and next steps'; }
+        else { v.hidden = true; }
+        return md;
+      })
+      .catch(function (e) {
+        $('tsMsg').textContent = 'ලොගය ගැනීම අසාර්ථකයි · failed: ' + e.message;
+        return null;
+      });
+  }
+  $('btnTroubleshoot').addEventListener('click', function () { fetchTroubleMarkdown(); });
+  $('btnTsCopy').addEventListener('click', function () {
+    if (!lastTroubleMd) { fetchTroubleMarkdown(); return; }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(lastTroubleMd).then(function () {
+        $('tsMsg').textContent = 'පිටපත් විය · Markdown copied ✓ — share it with the AnantPlay developer or Arena';
+      }, function () { $('tsMsg').textContent = 'පිටපත් කළ නොහැක — පහළ පෙළ තෝරා ගන්න · select the text below and copy manually'; });
+    } else {
+      $('tsMsg').textContent = 'පහළ පෙළ තෝරා ගන්න · select the text below and copy manually';
+    }
+  });
+  $('btnTsDownload').addEventListener('click', function () {
+    if (!lastTroubleMd) { $('tsMsg').textContent = 'පළමුව ලොගය ගන්න · get the log first'; return; }
+    var q = tsQuery();
+    var blob = new Blob([lastTroubleMd], { type: 'text/markdown' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = 'troubleshoot-' + (q.imdb || 'log') + '.md';
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  $('btnTsDownloadJson').addEventListener('click', function () {
+    var q = tsQuery();
+    if (!q.imdb) { $('tsMsg').textContent = 'IMDb id එකක් ලියන්න · enter an IMDb id first'; return; }
+    fetch('/api/troubleshoot' + q.qs)
+      .then(function (r) { return r.json(); })
+      .then(function (j) {
+        var blob = new Blob([JSON.stringify(j, null, 2)], { type: 'application/json' });
+        var a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = 'troubleshoot-' + (q.imdb || 'log') + '.json';
+        a.click();
+        URL.revokeObjectURL(a.href);
+      })
+      .catch(function (e) { $('tsMsg').textContent = 'JSON බාගැනීම අසාර්ථකයි · failed: ' + e.message; });
+  });
+
   // first paint of Tab 4 happens lazily on first open (zero cost until asked)
   var diagLoaded = false;
   $('tabDiag').addEventListener('click', function () {

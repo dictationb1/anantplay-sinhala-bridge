@@ -286,14 +286,14 @@ async function main() {
     const health = await (await fetch(base + '/health')).json();
     check('/health: ok (NOT degraded) with SUBS_KV bound', health.ok === true && health.status === 'ok', JSON.stringify(health).slice(0, 120));
     check('/health: storage=kv, no storageWarn', health.storage === 'kv' && !health.storageWarn);
-    check('/health: version 5.1.0 + the 9-source fleet', health.version === '5.1.0' && health.sources.length === 9, health.version + ' sources=' + (health.sources || []).length);
+    check('/health: version 5.2.0 + the 9-source fleet', health.version === '5.2.0' && health.sources.length === 9, health.version + ' sources=' + (health.sources || []).length);
     check('/health: whisper providers reported (groq on, workers_ai off)', health.whisper.groq === true && health.whisper.workers_ai === false);
 
     // ── B. /manifest.json — the ONE URL ──────────────────────────────────
     console.log('\n── B. /manifest.json (the ONE URL for Official AnantPlay) ──');
     const man = await (await fetch(base + '/manifest.json')).json();
     check('manifest: Stremio v3 resources/types/idPrefixes', man.resources[0] === 'subtitles' && man.types.join(',') === 'movie,series' && man.idPrefixes[0] === 'tt');
-    check('manifest: version 5.1.0 + Sinhala description', man.version === '5.1.0' && /සිංහල/.test(man.description));
+    check('manifest: version 5.2.0 + Sinhala description', man.version === '5.2.0' && /සිංහල/.test(man.description));
     check('manifest: the addon base is the live origin', man.url === base, man.url);
     // Subs.addonUrl strips /manifest.json then appends /subtitles/ — prove the resulting path answers:
     const subsFromAddon = await fetch(base + '/subtitles/movie/tt1111111.json');
@@ -402,8 +402,8 @@ async function main() {
     const diagRes = await fetch(base + '/api/diag');
     const diagText = await diagRes.text();
     const diag = JSON.parse(diagText);
-    check('/api/diag: 200 no-store, version 5.0.0, kvBound + aiBound booleans',
-      diagRes.status === 200 && diag.version === '5.1.0' && diag.runtime.kvBound === true && diag.runtime.aiBound === false
+    check('/api/diag: 200 no-store, version 5.2.0, kvBound + aiBound booleans',
+      diagRes.status === 200 && diag.version === '5.2.0' && diag.runtime.kvBound === true && diag.runtime.aiBound === false
       && diagRes.headers.get('cache-control') === 'no-store', diagRes.status);
     check('/api/diag: all 9 adapters with the public ids + lastSeen from the ring',
       diag.sources.length === 9 && diag.sources.map((s) => s.id).join(',') === 'piratelk,zoom,baiscope,subz,opensubsLegacy,opensubsStremio,thesubtitledb,subdl,subsource'

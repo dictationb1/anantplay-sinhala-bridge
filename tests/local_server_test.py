@@ -446,7 +446,7 @@ class TestDiagRoutes(unittest.TestCase):
         self.assertIn("no-store", headers.get("Cache-Control", ""))
         j = json.loads(data)
         self.assertTrue(j["ok"])
-        self.assertEqual(j["version"], "5.1.0")
+        self.assertEqual(j["version"], "5.2.0")
         self.assertFalse(j["runtime"]["kvBound"])
         self.assertFalse(j["runtime"]["aiBound"])
         ids = [s["id"] for s in j["sources"]]
@@ -495,7 +495,7 @@ class TestDiagRoutes(unittest.TestCase):
         self.assertEqual(status, 200)
         h = json.loads(data)
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "5.1.0")
+        self.assertEqual(h["version"], "5.2.0")
         self.assertEqual(len(h["sources"]), 9)
         status, _, data = get("/api/status")
         self.assertEqual(status, 200)

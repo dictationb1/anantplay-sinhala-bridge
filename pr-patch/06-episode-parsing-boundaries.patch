@@ -1,0 +1,30 @@
+From: AnantPlay Sinhala Bridge <bridge@anantplay-si-subs>
+Subject: [PATCH 06/6] episode-parsing-boundaries
+
+pageEpisode() defaulting a bare "E7" to season 1 sends the subtitle addon
+series/ttXXXX:1:7 even when the catalog passed season=3. The intent's season
+extra now wins over the blind default, and the bare-E pattern requires a word
+boundary so incidental "E3" text no longer parses as an episode.
+---
+
+--- a/src/me/champdev/weblock/PlayerActivity.java	2026-12-07 08:38:52.961382340 +0000
++++ b/src/me/champdev/weblock/PlayerActivity.java	2026-12-07 08:41:25.525860704 +0000
+@@ -1891,9 +1891,16 @@
+     /** {season, episode} of what is playing: what the page's URL or title say, else what the catalog screen passed; null for a movie. */
+     int[] pageEpisode() {
+         Intent in = getIntent();
+-        java.util.regex.Matcher m = java.util.regex.Pattern.compile("S(\\d+) E(\\d+)|E(\\d+)")
++        // "E5" alone no longer forces season 1: when the catalog passed a season
++        // extra it wins, and a bare E-number must be a standalone token (a word
++        // boundary before it), not "SEAL 6" or "The E3 Expo" style text.
++        java.util.regex.Matcher m = java.util.regex.Pattern.compile("S(\\d+) E(\\d+)|(?<![A-Za-z0-9])E(\\d+)(?!\\d)")
+             .matcher(History.episode(String.valueOf(in.getStringExtra("pageUrl")), String.valueOf(in.getStringExtra("pageTitle"))));
+-        if (m.find()) return new int[]{m.group(1) != null ? Integer.parseInt(m.group(1)) : 1, Integer.parseInt(m.group(1) != null ? m.group(2) : m.group(3))};
++        if (m.find()) {
++            int season = m.group(1) != null ? Integer.parseInt(m.group(1)) : Math.max(1, in.getIntExtra("season", 1));
++            int episode = Integer.parseInt(m.group(1) != null ? m.group(2) : m.group(3));
++            return new int[]{season, episode};
++        }
+         int s = in.getIntExtra("season", 0), e = in.getIntExtra("episode", 0);
+         return s > 0 || e > 0 ? new int[]{s, e} : null;
+     }

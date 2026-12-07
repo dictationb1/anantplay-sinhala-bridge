@@ -39,11 +39,18 @@ import {
 } from './lib.js';
 import { LANGUAGES, langOf } from './languages.js';
 import { recordEvent } from './ring.js';
+import {
+  strongTitleMatch, episodeGateOf, looksForcedOrHi, fpsEvidenceOf,
+} from './identity.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // the result shape: { provider, id, url, lang (osCode), release, fileName,
-//                    ai, downloads, hearingImpaired, tier }
+//                    ai, downloads, hearingImpaired, tier,
+//                    identity, episodeGate }  (v5.2 fields — see below)
 //   tier 0 = Sri Lankan human · 1 = global human · 2 = ai_transcribed (Whisper)
+//   identity: 'imdb' (the post printed the requested tt id) |
+//             'title+year' (strong fallback match) | 'imdb-exact' (API scoped)
+//   episodeGate: 'exact' | 'mismatch' | 'unproven' | undefined (not a series)
 // ─────────────────────────────────────────────────────────────────────────────
 
 function timeoutSignal(ms) {
@@ -55,6 +62,17 @@ function timeoutSignal(ms) {
  *  search endpoint. Absent in normal traffic: zero behaviour change. */
 function noteSink(env, host, status) {
   try { if (env && typeof env.__diagSink === 'function') env.__diagSink(host, status); } catch (e) { /* diag only */ }
+}
+
+/** v5.2 troubleshoot trace: when the caller passes env.__trace (a per-request
+ *  array — never a global), every accept/reject decision of the identity
+ *  gates lands in the per-title troubleshoot log. Absent in normal traffic. */
+function noteTrace(env, source, decision, detail) {
+  try {
+    if (env && Array.isArray(env.__trace)) {
+      env.__trace.push({ source, decision, detail: String(detail || '').slice(0, 160) });
+    }
+  } catch (e) { /* trace only */ }
 }
 
 // ── v5.1: the isolate-scoped 10-minute per-source circuit breaker ───────────
@@ -139,6 +157,40 @@ export function titleYearMatch(postTitle, searchedTitle, year) {
   return true;
 }
 
+/** v5.2 the ONE identity+episode admission rule every Lankan adapter applies
+ *  before a row may exist at all. Returns the stamped fields on accept, null
+ *  on reject (with the reject reason traced for the troubleshoot log).
+ *    1. IMDb gate — when the post prints tt ids, the requested id must be there;
+ *    2. Title gate — only when NO ids are printed: strongTitleMatch (all
+ *       stopword-filtered tokens, sequel-number-aware, year-equal);
+ *    3. Episode gate — for an episode request, 'mismatch' rows are rejected
+ *       outright; 'unproven' rows are stamped (never outrank 'exact' rows and
+ *       are omitted from episode listings by the caller).
+ *  A post with NO identity evidence whatsoever can never pass. */
+function lankanAdmission(env, source, postTexts, imdb, ids, title, year, season, episode) {
+  const joined = [].concat(postTexts || []).filter(Boolean).join(' ');
+  // 1. IMDb gate
+  if (imdb && ids && ids.length) {
+    if (ids.indexOf(imdb) < 0) {
+      noteTrace(env, source, 'reject', 'post prints tt ids ' + [...new Set(ids)].slice(0, 3).join(',') + ' but not the requested ' + imdb);
+      return null;
+    }
+    return { identity: 'imdb' };
+  }
+  // 2. strong title+year fallback (only when the post prints NO id at all)
+  if (imdb) {
+    const m = strongTitleMatch(joined, title, year);
+    if (!m.ok) {
+      noteTrace(env, source, 'reject', 'no tt id printed and the title fallback failed: ' + m.reason);
+      return null;
+    }
+    noteTrace(env, source, 'accept', 'no tt id printed — strong title+year fallback: ' + m.reason);
+    return { identity: 'title+year' };
+  }
+  noteTrace(env, source, 'reject', 'no identity evidence (no tt id printed, no requested id to match)');
+  return null;
+}
+
 /** Search piratelk's WP REST API (bypasses its Cloudflare search wall). */
 export async function pirateLkSourceSearch(imdb, season, episode, title, env, year) {
   if (sourceBreakerRemaining('piratelk') > 0) return [];
@@ -164,18 +216,26 @@ export async function pirateLkSourceSearch(imdb, season, episode, title, env, ye
       if (!dl) continue;
       const dlUrl = dl.replace(/&amp;/g, '&');
       if (!pirateLkAllowedUrl(dlUrl)) continue;
-      if (imdb && ids.length && ids.indexOf(imdb) < 0) continue; // wrong movie safety
-      // v5.1 Title+Year fallback: WP posts that never print tt… still match when
-      // the whole searched title + the year appear in the post title
-      if (imdb && !ids.length && !titleYearMatch(p && p.title && p.title.rendered, title, year)) continue;
       const slug = String((p && p.slug) || '');
       const name = String((p && p.title && p.title.rendered) || slug)
         .replace(/&#8211;|&#8212;/g, '-').replace(/<[^>]+>/g, '')
         .replace(/\s*සිංහල.*$/, '').replace(/\s+/g, ' ').trim();
+      // v5.2: the unified identity admission (imdb gate / strong title+year)
+      const admit = lankanAdmission(env, 'piratelk', [name, slug], imdb, ids, title, year, season, episode);
+      if (!admit) continue;
+      // v5.2: the episode gate (a mismatched episode row never exists)
+      const gate = episodeGateOf([name, slug, html.slice(0, 2000)], season, episode);
+      if (gate === 'mismatch') {
+        noteTrace(env, 'piratelk', 'reject', 'episode evidence contradicts S' + season + 'E' + episode + ' in "' + (name || slug).slice(0, 60) + '"');
+        continue;
+      }
+      noteTrace(env, 'piratelk', 'accept', (name || slug).slice(0, 60) + ' → episode ' + gate + ', identity ' + admit.identity);
       out.push({
         provider: 'piratelk', id: 'piratelk:' + (slug || dlUrl), url: dlUrl, lang: 'sin',
         release: name || 'PirateLK Sinhala', fileName: (name || 'PirateLK') + '.srt',
         ai: false, downloads: 0, hearingImpaired: false, tier: 0,
+        identity: admit.identity, episodeGate: gate,
+        forced: looksForcedOrHi(name + ' ' + slug), fps: fpsEvidenceOf(name + ' ' + slug),
       });
     }
     return out;
@@ -216,7 +276,12 @@ export async function zoomLkSourceSearch(imdb, season, episode, title, env, year
     if (res.status !== 200) return [];
     const html = await readPageText(res);
     if (looksLikeChallenge(html)) { tripSourceBreaker('zoomlk'); return []; }
-    const postLinks = [...new Set(html.match(/https:\/\/zoom\.lk\/[a-z0-9%.-]{8,}\/g/g) || [])]
+    // v5.2 FIX (newly found, beyond the prior audit): the v5.1 port of repo B's
+    // zoom adapter lost the trailing slash of the post-link regex — the pattern
+    // demanded a literal "g" at the end of the URL (`…{8,}\/g/g`), so it could
+    // NEVER match a real https://zoom.lk/<slug>/ link and the zoom leg silently
+    // returned [] on the live site even when posts existed. The slash is back.
+    const postLinks = [...new Set(html.match(/https:\/\/zoom\.lk\/[a-z0-9%.-]{8,}\//g) || [])]
       .filter((u) => /sinhala|subtitle|sub\b/i.test(decodeURIComponent(u))).slice(0, ZOOM_MAX_POSTS);
     const want = new Set(TOKEN_RE_WORDS(q));
     const out = [];
@@ -230,15 +295,39 @@ export async function zoomLkSourceSearch(imdb, season, episode, title, env, year
       try {
         postTitle = decodeURIComponent(u).split('/').filter(Boolean).pop().replace(/-sinhala-subtitle.*/, '').replace(/-/g, ' ');
       } catch (e) { postTitle = u; }
-      if (want.size && !TOKEN_RE_WORDS(postTitle).some((t) => want.has(t))) continue; // never surface another movie
-      // v5.1 Title+Year fallback: a post page that prints no tt… still matches
-      // when the post title carries the whole searched title + the year
+      // v5.2 FIX (the ZoomLK gate bypass): a ONE-token overlap no longer
+      // suffices — EVERY searchable token of the QUERY must appear in the post
+      // slug (stopword-filtered; sequel numbers count as tokens). Extra words
+      // in the slug ("season", "bluray") are fine; a MISSING query word never is.
+      // This is the cheap first pass; the full identity gate runs below.
+      if (want.size) {
+        const have = new Set(TOKEN_RE_WORDS(postTitle));
+        let missing = null;
+        for (const t of want) { if (!have.has(t)) { missing = t; break; } }
+        if (missing) {
+          noteTrace(env, 'zoomlk', 'reject', 'slug lacks the query token "' + missing + '": "' + postTitle.slice(0, 60) + '"');
+          continue; // never surface another movie
+        }
+      }
+      // v5.2 FIX: the strict IMDb gate zoom never had — when the post page
+      // prints tt ids, the REQUESTED id must be among them (the v5.1 bug let a
+      // foreign post that printed another tt id pass on one shared token).
       const ids = page.match(/tt\d{7,9}/g) || [];
-      if (imdb && !ids.length && !titleYearMatch(postTitle, title, year)) continue;
+      const admit = lankanAdmission(env, 'zoomlk', [postTitle, page.slice(0, 2000)], imdb, ids, title, year, season, episode);
+      if (!admit) continue;
+      // v5.2: the episode gate (a mismatched episode row never exists)
+      const gate = episodeGateOf([postTitle, page.slice(0, 2000)], season, episode);
+      if (gate === 'mismatch') {
+        noteTrace(env, 'zoomlk', 'reject', 'episode evidence contradicts S' + season + 'E' + episode + ' in "' + postTitle.slice(0, 60) + '"');
+        continue;
+      }
+      noteTrace(env, 'zoomlk', 'accept', postTitle.slice(0, 60) + ' → episode ' + gate + ', identity ' + admit.identity);
       out.push({
         provider: 'zoomlk', id: 'zoomlk:' + id, url: 'https://zoom.lk/sub-download/' + id, lang: 'sin',
         release: postTitle || 'Zoom Sinhala', fileName: (postTitle || 'Zoom') + '.srt',
         ai: false, downloads: 0, hearingImpaired: false, tier: 0,
+        identity: admit.identity, episodeGate: gate,
+        forced: looksForcedOrHi(postTitle), fps: fpsEvidenceOf(postTitle),
       });
       if (out.length >= ZOOM_MAX_POSTS) break;
     }
@@ -288,20 +377,28 @@ async function wpSiteSourceSearch(env, site, imdb, season, episode, title, year)
       if (!pr || pr.status !== 200) continue;
       const page = await readPageText(pr).catch(() => '');
       const ids = page.match(/tt\d{7,9}/g) || [];
-      if (imdb && ids.length && ids.indexOf(imdb) < 0) continue; // wrong movie safety
-      // v5.1 Title+Year fallback: a post that never prints tt… still matches
-      // when its URL slug carries the whole searched title + the year
       let postTitle = '';
       try { postTitle = decodeURIComponent(u).split('/').filter(Boolean).pop().replace(/-/g, ' ').slice(0, 60); } catch (e) { postTitle = ''; }
-      if (imdb && !ids.length && !titleYearMatch(postTitle, title, year)) continue;
+      // v5.2: the unified identity admission (imdb gate / strong title+year)
+      const admit = lankanAdmission(env, site.provider, [postTitle, page.slice(0, 2000)], imdb, ids, title, year, season, episode);
+      if (!admit) continue;
+      // v5.2: the episode gate (a mismatched episode row never exists)
+      const gate = episodeGateOf([postTitle, page.slice(0, 2000)], season, episode);
+      if (gate === 'mismatch') {
+        noteTrace(env, site.provider, 'reject', 'episode evidence contradicts S' + season + 'E' + episode + ' in "' + postTitle.slice(0, 60) + '"');
+        continue;
+      }
       const link = (page.match(new RegExp('href="([^"]+(?:\\.srt|\\.zip|/download/)[^"]*)"', 'i')) || [])[1] || '';
       if (!link) continue;
       const dlUrl = link.replace(/&amp;/g, '&');
       if (!wpAllowedUrl(site.host, dlUrl)) continue;
+      noteTrace(env, site.provider, 'accept', postTitle.slice(0, 60) + ' → episode ' + gate + ', identity ' + admit.identity);
       out.push({
         provider: site.provider, id: site.provider + ':' + dlUrl.slice(-48), url: dlUrl, lang: 'sin',
         release: postTitle || site.provider, fileName: (postTitle || site.provider) + '.srt',
         ai: false, downloads: 0, hearingImpaired: false, tier: 0,
+        identity: admit.identity, episodeGate: gate,
+        forced: looksForcedOrHi(postTitle), fps: fpsEvidenceOf(postTitle),
       });
       if (out.length >= 2) break;
     }
@@ -335,7 +432,7 @@ export async function theSubtitleDbSearch(env, imdb, season, episode, osCode) {
   const code = tsdbCode(osCode);
   if (!/^tt\d{4,10}$/.test(String(imdb || '')) || !code) return [];
   const url = siteBaseOf(env, 'TSDB_BASE', 'https://api.thesubtitledb.org') + '/v1/by-imdb/' + imdb
-    + (season > 0 ? '/season/' + season + '/episode/' + episode : '')
+    + (season > 0 ? '/season/' + season + (episode > 0 ? '/episode/' + episode : '') : '')
     + '?lang=' + encodeURIComponent(code) + '&limit=50';
   // v5.1: pinned same-host redirect validation + capped read
   const res = await fetchPinnedPage(url, { 'User-Agent': SUBDL_UA, Accept: 'application/json' }, SOURCE_TIMEOUT_MS);
@@ -360,6 +457,10 @@ export async function theSubtitleDbSearch(env, imdb, season, episode, osCode) {
       provider: 'thesubtitledb', id: 'tsdb:' + dl.slice(-48), url: dl, lang: String(osCode).toLowerCase(),
       release, fileName: release + (fmt === 'srt' ? '.srt' : '.' + fmt),
       ai, downloads: 0, hearingImpaired: !!(o && o.hearing_impaired), tier: ai ? 2 : 1,
+      // v5.2 stamps: API scoped by imdb; episode-exact only when the query
+      // actually carried the episode filter (season-scoped queries are unproven)
+      identity: 'imdb-exact', episodeGate: season > 0 ? (episode > 0 ? 'exact' : 'unproven') : undefined,
+      forced: looksForcedOrHi(release), fps: fpsEvidenceOf(release),
     });
   }
   out.sort((a, b) => Number(a.ai) - Number(b.ai)); // SubOs.java:124 — ai last, stable
@@ -426,6 +527,9 @@ export async function subsourceSearch(env, imdb, season, episode, osCode, apiKey
       lang: String(osCode).toLowerCase(), release: release || 'Subsource ' + o.subtitleId,
       fileName: (release || 'Subsource ' + o.subtitleId).replace(/\.srt$/, '') + '.srt',
       ai: false, downloads: Math.max(0, Number(o.downloads || 0)), hearingImpaired: !!o.hearingImpaired, tier: 1,
+      // v5.2 stamps: imdb-scoped; episode-exact only when the release filter above ran
+      identity: 'imdb-exact', episodeGate: season > 0 ? (episode > 0 ? 'exact' : 'unproven') : undefined,
+      forced: looksForcedOrHi(release), fps: fpsEvidenceOf(release),
     });
   }
   return out;
@@ -561,17 +665,49 @@ export async function searchHumanSubs(env, q) {
       failed.push(name + ': ' + msg);
     }
   });
-  for (const os of want) byLang[os] = dedupeAndRank(byLang[os]);
+  // v5.2: central stamps for the API-scoped sources (their searches run by
+  // imdb id — identity is exact by construction; the episode gate depends on
+  // whether the API query actually filtered the episode)
+  const episodeScoped = season > 0 && episode > 0;
+  const apiSources = new Set(['opensubtitles', 'stremio-opensubtitles', 'thesubtitledb', 'subdl', 'subsource']);
+  for (const os of want) {
+    for (const row of byLang[os]) {
+      if (apiSources.has(row.provider) && !row.identity) {
+        row.identity = 'imdb-exact';
+        if (!row.episodeGate) row.episodeGate = season === 0 ? undefined : (episodeScoped ? 'exact' : 'unproven');
+      }
+    }
+    byLang[os] = dedupeAndRank(byLang[os], { type, season, episode });
+  }
   return { byLang, failed };
 }
 
-/** Dedupe (URL + release) and rank: Lankan human → global human → ai, downloads inside each. */
-export function dedupeAndRank(rows) {
+/**
+ * Dedupe (URL + release) and rank with the v5.2 IDENTITY DISCIPLINE:
+ *   1. episode-proven rows beat episode-unproven rows (episode requests only);
+ *   2. identity-exact rows (imdb / imdb-exact) beat title+year fallbacks;
+ *   3. Lankan human (tier 0) → global human (tier 1) → ai (tier 2);
+ *   4. forced/HI-suspect rows sink to the bottom of their tier;
+ *   5. downloads decide ties only — popularity NEVER beats correctness.
+ * THE IRRELEVANCE CUT-OFF: for an episode request a 'mismatch' row is dropped
+ * entirely, and a Lankan row carrying NO identity stamp (a pre-v5.2 cached
+ * artifact or a future adapter bug) is dropped entirely — junk must vanish so
+ * the correct English-translation fallback can happen, never outrank truth.
+ * opts: { type, season, episode } — omit for the plain dedupe+sort behaviour.
+ */
+export function dedupeAndRank(rows, opts) {
+  const o = opts || {};
+  const isEpisode = o.type === 'series' && Number(o.season) > 0 && Number(o.episode) > 0;
   const seenUrl = new Set();
   const seenRelease = new Set();
   const out = [];
   for (const r of rows || []) {
     if (!r || !r.url) continue;
+    // the irrelevance cut-off (episode requests)
+    if (isEpisode && r.episodeGate === 'mismatch') continue;
+    // a Lankan row with NO identity evidence at all never exists (defence in
+    // depth against stale pre-v5.2 caches / future adapter regressions)
+    if (r.tier === 0 && !r.identity) continue;
     if (seenUrl.has(r.url)) continue;
     const rel = String(r.release || r.fileName || '').toLowerCase().replace(/\.(srt|ass|ssa|vtt|zip)$/, '');
     if (rel && seenRelease.has(rel)) continue;
@@ -579,8 +715,13 @@ export function dedupeAndRank(rows) {
     if (rel) seenRelease.add(rel);
     out.push(r);
   }
+  const gateRank = (r) => (isEpisode ? (r.episodeGate === 'exact' ? 0 : 1) : 0);
+  const identRank = (r) => (r.identity === 'imdb' || r.identity === 'imdb-exact' ? 0 : 1);
   out.sort((a, b) =>
+    (gateRank(a) - gateRank(b)) ||
+    (identRank(a) - identRank(b)) ||
     (Number(a.tier ?? 1) - Number(b.tier ?? 1)) ||
+    (Number(a.forced ? 1 : 0) - Number(b.forced ? 1 : 0)) ||
     (Number(b.downloads || 0) - Number(a.downloads || 0)));
   return out;
 }
@@ -593,11 +734,19 @@ function memStore() {
   return globalThis[k];
 }
 function kvGetLocal(env, key) {
-  if (env && env.SUBS_KV) return env.SUBS_KV.get(key);
+  // v5.2 FIX (newly found): this used to return a BARE null on a KV-less env,
+  // and the caller did `get(key).catch(...)` — a null .catch threw TypeError,
+  // crashing the pure listing route (500) whenever SUBS_KV was not bound (the
+  // documented degraded mode). Always return a Promise.
+  if (env && env.SUBS_KV) return Promise.resolve(env.SUBS_KV.get(key));
   const v = memStore().get(key);
-  return v === undefined ? null : v;
+  return Promise.resolve(v === undefined ? null : v);
 }
 const HUM_TTL_S = 6 * 3600;
+/** v5.2: the search-result schema version baked into the hum: cache key — the
+ *  v5.2 identity stamps changed what a row IS, so every pre-v5.2 cached search
+ *  (which may contain un-gated wrong-identity rows) is bypassed, never served. */
+const HUM_SCHEMA = 'v52';
 
 /** Search with the per-title KV cache (a repeat view costs ZERO subrequests). */
 export async function searchHumanSubsCached(env, q, kvGet, kvPut) {
@@ -607,9 +756,13 @@ export async function searchHumanSubsCached(env, q, kvGet, kvPut) {
   // DIFFERENT searches over the same title and must never shadow each other.
   // v5.1: fastOnly searches get their own suffix — a fast (tsdb+stremio) pivot
   // probe must never shadow a later full-fleet search for the same language.
+  // v5.2: + the schema suffix + the YEAR (a v5.1 listing cached under the same
+  // identity without the year must never shadow a year-aware search).
   const langs = (Array.isArray(q && q.wantOsCodes) ? q.wantOsCodes : ['sin']).slice().sort().join(',');
   const key = 'hum:' + type + ':' + q.imdb + ':' + (Number(q.season) || 0) + ':' + (Number(q.episode) || 0) + ':' + langs
-    + ((q && q.fastOnly) ? ':fast' : '');
+    + ':' + String(q && q.year || '').slice(0, 4)
+    + ((q && q.fastOnly) ? ':fast' : '')
+    + ':' + HUM_SCHEMA;
   const get = kvGet || ((k) => kvGetLocal(env, k));
   const put = kvPut || (async (k, v) => {
     if (env && env.SUBS_KV) { await env.SUBS_KV.put(k, v, { expirationTtl: HUM_TTL_S }); return; }
@@ -620,7 +773,11 @@ export async function searchHumanSubsCached(env, q, kvGet, kvPut) {
     if (cached) {
       try {
         const j = JSON.parse(cached);
-        if (j && j.byLang) return j;
+        if (j && j.byLang) {
+          // a cached answer that predates the v5.2 stamps is never trusted
+          const anyRow = Object.values(j.byLang).flat()[0];
+          if (!anyRow || anyRow.identity) return j;
+        }
       } catch (e) { /* refetch */ }
     }
   }

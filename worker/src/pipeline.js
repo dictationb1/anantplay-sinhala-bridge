@@ -41,7 +41,7 @@
 import {
   sha256Hex, publishSrt, parseSrtCues, reassembleSrt, toCleanSrt,
   openSubsSearch, stremioOsSearch, subdlSearch, pirateLkSearch, fetchUpstreamSub, SUBDL_UA,
-  encodeV5Token, decodeV5Token, noteFetchBudget,
+  encodeV5Token, decodeV5Token, noteFetchBudget, budgetSnapshot,
 } from './lib.js';
 import {
   chainOf, providerStatus, translateWithFailover, ProviderError,
@@ -52,8 +52,12 @@ import {
   cinemetaContext, registerForGenres, flagCuesForPolish, buildPolishPrompt, validPolishedCue,
 } from './cinema.js';
 import { searchHumanSubsCached } from './sources.js';
+import {
+  cueStats, timingPlausibility, estimateTimingCorrection, timingConsensus,
+  applyTimingCorrection,
+} from './timing.js';
 
-const PIPELINE_VERSION = '5.1.0';
+const PIPELINE_VERSION = '5.2.0';
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 const MIN_CUES = 8;                 // below this the file is not a real subtitle track
 const MAX_CUES = 6000;              // a 4-hour movie has ~4000 cues; refuse anything absurd
@@ -71,17 +75,28 @@ const LOCK_TTL_MS = 90000;          // single-flight heartbeat window
 // NO TTL, and /sub/v5 answered the hardcoded “no subtitle source found in any
 // language for this title” FOREVER — while 139 TheSubtitleDB + 73 OpenSubtitles
 // English files were one query away. v5.1 rules:
-//   · schemaVer 51 is stamped on every job record; ANY stored error job with
+//   · schemaVer 52 (v5.2) is stamped on every job record; ANY stored error job with
 //     !schemaVer || schemaVer < 51 is stale by definition (a v5.0-shaped
 //     poisoned entry) and auto-retried on the next request;
 //   · even a v5.1 `no-source` expires after 15 minutes (NEVER forever);
 //   · `download-failed` / `provider-failed` expire after 60 seconds;
 //   · ?fresh=1 on /sub/<token>.srt forces an immediate fresh retry.
-const SCHEMA_VER = 51;
+const SCHEMA_VER = 52;
 const NO_SOURCE_TTL_MS = 15 * 60 * 1000; // a proven no-source is only final for 15 min
 const FAIL_TTL_MS = 60 * 1000;           // download/provider failures: retry in 60 s
 const NO_SOURCE_TTL_S = 900;             // KV expirationTtl (seconds) for no-source jobs
 const FAIL_TTL_S = 60;                   // KV expirationTtl (seconds) for other error jobs
+// v5.2 TTLs for the intermediate KV keys (v5.1 wrote several with NO TTL — a
+// finished job's scratch data lived forever). Every family is documented in
+// README §Storage: entext/sidone 7 d · paired/polish/subjob 30 d · meta/ctx 30 d.
+const INTERMEDIATE_TTL_S = 7 * 24 * 3600;
+const ARTIFACT_MAP_TTL_S = 30 * 24 * 3600;
+const META_TTL_S = 30 * 24 * 3600;
+/** v5.2: the artifact/token schema — deterministic tokens hash it in, so every
+ *  fixed subtitle gets a NEW URL. AnantPlay caches downloads per URL forever
+ *  (SubFetch.java:42), so a version bump is the ONLY way a user playing a
+ *  previously-wrong cached file gets the corrected artifact. */
+const TOKEN_SCHEMA = 'v52';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // job store — KV when bound, per-isolate Map fallback otherwise (dev / no-KV parity)
@@ -151,7 +166,10 @@ function parseStremioId(idSeg) {
  * exists, so a listing is cacheable while the download lazily starts the exact
  * job it names. Payload is attacker-writable: every field re-validated here. */
 function v5JobToken(type, imdb, season, episode, lang) {
-  return encodeV5Token({ k: 'job', t: type === 'series' ? 'series' : 'movie', i: imdb, s: season || 0, e: episode || 0, l: lang });
+  // v5.2: the payload carries the token schema — the URL changes with every
+  // schema bump, so AnantPlay's permanent per-URL cache (SubFetch.java:42)
+  // can never trap a user on a pre-bump artifact.
+  return encodeV5Token({ k: 'job', t: type === 'series' ? 'series' : 'movie', i: imdb, s: season || 0, e: episode || 0, l: lang, v: 52 });
 }
 function decodeV5JobToken(p) {
   if (!p || p.k !== 'job' || typeof p.i !== 'string') return null;
@@ -170,13 +188,23 @@ function decodeV5JobToken(p) {
 /** v5 self-describing HUMAN token — one upstream human file. The URL is
  * re-validated against the allowlist at fetch time (nothing in a token is
  * trusted): a tampered token is a 400, never an SSRF. */
-function v5HumanToken(url, osLang, release) {
-  return encodeV5Token({ k: 'h', u: String(url).slice(0, 700), l: String(osLang).slice(0, 3), r: String(release || '').slice(0, 100) });
+function v5HumanToken(url, osLang, release, season, episode) {
+  // v5.2: s/e (the episode identity) ride along so the fetch selects the right
+  // entry from a season-pack zip, and the schema version changes the URL on
+  // every bump (AnantPlay's permanent per-URL cache).
+  return encodeV5Token({
+    k: 'h', u: String(url).slice(0, 700), l: String(osLang).slice(0, 3), r: String(release || '').slice(0, 100),
+    s: Number(season) || 0, e: Number(episode) || 0, v: 52,
+  });
 }
 function decodeV5HumanToken(p) {
   if (!p || p.k !== 'h' || typeof p.u !== 'string' || !/^https?:\/\//.test(p.u)) return null;
   if (!/^[a-z]{2,3}$/.test(String(p.l || ''))) return null;
-  return { url: p.u, osLang: String(p.l).toLowerCase(), release: String(p.r || '').slice(0, 100) };
+  return {
+    url: p.u, osLang: String(p.l).toLowerCase(), release: String(p.r || '').slice(0, 100),
+    season: Math.max(0, Math.min(999, Number(p.s) || 0)),
+    episode: Math.max(0, Math.min(9999, Number(p.e) || 0)),
+  };
 }
 
 // ── v5: the AnantPlay listing (Subs.java-compatible `subtitles` entries) ─────
@@ -187,16 +215,24 @@ function decodeV5HumanToken(p) {
  * ranking" + autoSubs takes found.get(0)):
  *   Sri Lankan human → global human → ai_transcribed (Whisper) → auto-translated.
  * Sinhala group first, then Tamil, then human English (nothing to auto-translate).
+ * v5.2 EPISODE RULE: for an episode request (season>0, episode>0) the human
+ * groups carry ONLY episode-proven rows. Episode-UNPROVEN human rows (a season
+ * pack, a bare movie-style post) are omitted entirely: AnantPlay auto-picks
+ * the FIRST entry, and the episode-exact auto-translated entry (built from an
+ * episode-scoped English search) is a better pick than a possibly-wrong-
+ * episode Sinhala file. This is the documented wrong-episode fix.
  */
 function stremioSubtitleEntries(origin, o) {
   const entries = [];
-  const humanOf = (os) => (o.human && Array.isArray(o.human[os]) ? o.human[os] : []).slice(0, 3);
+  const isEpisode = o.type === 'series' && Number(o.season) > 0 && Number(o.episode) > 0;
+  const humanOf = (os) => (o.human && Array.isArray(o.human[os]) ? o.human[os] : [])
+    .filter((h) => h && h.url && !(isEpisode && h.episodeGate !== 'exact'))
+    .slice(0, 3);
   const pushGroup = (osCode, langCode, englishName) => {
     for (const h of humanOf(osCode)) {
-      if (!h || !h.url) continue;
       entries.push({
         id: String(h.id || h.provider + ':' + String(h.url).slice(-24)),
-        url: origin + '/sub/' + v5HumanToken(h.url, osCode, h.release) + '.srt',
+        url: origin + '/sub/' + v5HumanToken(h.url, osCode, h.release, o.season, o.episode) + '.srt',
         lang: osCode,
         subtitleFileName: String(h.fileName || (h.release || englishName) + '.srt'),
         ...(h.hearingImpaired ? { hearingImpaired: true } : {}),
@@ -220,10 +256,9 @@ function stremioSubtitleEntries(origin, o) {
   pushGroup('tam', 'ta', 'Tamil');
   // English: the translation SOURCE language — human / Whisper-ai files only
   for (const h of humanOf('eng').slice(0, 1)) {
-    if (!h || !h.url) continue;
     entries.push({
       id: String(h.id || h.provider + ':' + String(h.url).slice(-24)),
-      url: origin + '/sub/' + v5HumanToken(h.url, 'eng', h.release) + '.srt',
+      url: origin + '/sub/' + v5HumanToken(h.url, 'eng', h.release, o.season, o.episode) + '.srt',
       lang: 'eng',
       subtitleFileName: String(h.fileName || (h.release || 'English') + '.srt'),
       ...(h.ai ? { ai: true } : {}),
@@ -234,7 +269,7 @@ function stremioSubtitleEntries(origin, o) {
 }
 
 async function deterministicToken(prefix, jobId) {
-  return (await sha256Hex(prefix + '|' + jobId)).slice(0, 16);
+  return (await sha256Hex(prefix + '|' + TOKEN_SCHEMA + '|' + jobId)).slice(0, 16);
 }
 
 async function getJob(env, jobId) {
@@ -243,7 +278,7 @@ async function getJob(env, jobId) {
   try { return JSON.parse(raw); } catch (e) { return null; }
 }
 
-/** v5.1: every job record is stamped schemaVer 51. Error jobs additionally
+/** v5.1: every job record is stamped schemaVer (52 in v5.2). Error jobs additionally
  *  carry their KV TTL (no-source 15 min / other 60 s) — on the real KV the
  *  entry evaporates by itself; on the memory fallback (or an already-poisoned
  *  pre-5.1 KV entry) the staleness checks below auto-heal them instead. */
@@ -257,7 +292,7 @@ async function putJob(env, job) {
 }
 
 /** v5.1: is a stored ERROR job still authoritative, or stale (auto-heal)?
- *  · any error job without schemaVer 51 is a v5.0-shaped poisoned entry → stale;
+ *  · any error job without the current schemaVer is a poisoned pre-bump entry → stale;
  *  · no-source: authoritative for 15 minutes only;
  *  · download-failed / provider-failed / anything else: 60 seconds. */
 function errorJobIsStale(job, now) {
@@ -281,12 +316,12 @@ async function acquireLock(env, jobId, now) {
     const until = Number(raw) || 0;
     if (until > (now || Date.now())) return false;   // a live runner exists
   }
-  await kvPut(env, key, String((now || Date.now()) + LOCK_TTL_MS));
+  await kvPut(env, key, String((now || Date.now()) + LOCK_TTL_MS), Math.ceil(LOCK_TTL_MS / 1000) + 5);
   return true;
 }
 
 async function heartbeatLock(env, jobId, now) {
-  await kvPut(env, 'lock:' + jobId, String((now || Date.now()) + LOCK_TTL_MS)).catch(() => {});
+  await kvPut(env, 'lock:' + jobId, String((now || Date.now()) + LOCK_TTL_MS), Math.ceil(LOCK_TTL_MS / 1000) + 5).catch(() => {});
 }
 
 async function releaseLock(env, jobId) {
@@ -323,43 +358,71 @@ async function cinemetaFetch(env, path, timeoutMs) {
   return res.json().catch(() => null);
 }
 
-/** Title (and optional season/episode) → {imdb, name, year} via Cinemeta search. */
-async function cinemetaResolve(title, type, env) {
+/** Title (and optional season/episode) → metadata via Cinemeta search.
+ *  v5.2: year-aware + ambiguity-surfacing (the v5.1 first-hit rule silently
+ *  resolved "The Matrix" 1999 vs "The Matrix Resurrections" to whichever
+ *  Cinemeta listed first). When `year` is given, a year-equal hit wins; when
+ *  several DIFFERENT titles match and no year disambiguates them, the result
+ *  carries `ambiguous: true` + the candidates so /api/resolve and the
+ *  dashboard can surface the choice instead of guessing. */
+async function cinemetaResolve(title, type, env, year) {
   const q = String(title || '').trim();
   if (q.length < 2) return null;
   const j = await cinemetaFetch(env, '/catalog/' + type + '/top/search=' + encodeURIComponent(q.slice(0, 120)) + '.json');
   const metas = j && Array.isArray(j.metas) ? j.metas : [];
+  const hits = [];
   for (const m of metas) {
     const id = String(m.imdb_id || m.id || '');
     if (/^tt\d{4,10}$/.test(id)) {
-      return { imdb: id, name: String(m.name || q), year: String(m.releaseInfo || '') };
+      hits.push({ imdb: id, name: String(m.name || q), year: String(m.releaseInfo || m.year || '') });
     }
   }
-  return null;
+  if (!hits.length) return null;
+  const wantYear = String(year || '').trim();
+  if (/^\d{4}$/.test(wantYear)) {
+    const exact = hits.filter((h) => String(h.year).indexOf(wantYear) >= 0);
+    if (exact.length) return { ...exact[0], yearRequested: wantYear, candidates: hits.slice(0, 5) };
+  }
+  const distinct = [...new Set(hits.slice(0, 5).map((h) => h.name))];
+  if (distinct.length > 1) {
+    return { ...hits[0], ambiguous: true, candidates: hits.slice(0, 5) };
+  }
+  return hits[0];
 }
 
-/** IMDb id → {imdb, name, year} via the Cinemeta meta detail endpoint. */
+/** IMDb id → {imdb, name, year, runtime} via the Cinemeta meta detail endpoint.
+ *  v5.2: `runtime` (minutes, 0 when unknown) feeds the timing-trust scoring. */
 async function cinemetaMeta(type, imdb, env) {
   noteFetchBudget();
   const j = await cinemetaFetch(env, '/meta/' + type + '/' + encodeURIComponent(imdb) + '.json');
   const m = j && j.meta ? j.meta : null;
-  if (!m) return { imdb, name: imdb, year: '' };
-  return { imdb, name: String(m.name || imdb), year: String(m.releaseInfo || m.year || '') };
+  if (!m) return { imdb, name: imdb, year: '', runtime: 0 };
+  const rtRaw = m.runtime || m.runtimeMinutes || (m.behaviorHints && m.behaviorHints.runtime) || '';
+  let runtime = 0;
+  { const mm = /(?:^|\D)(\d{1,3})\s*min/i.exec(String(rtRaw)); if (mm) runtime = Number(mm[1]); }
+  if (!runtime) { const hh = /(\d)\s*h(?:ou?rs?)?\s*(?:(\d{1,2})\s*min)?/i.exec(String(rtRaw)); if (hh) runtime = Number(hh[1]) * 60 + Number(hh[2] || 0); }
+  if (!runtime && typeof m.runtime === 'number') runtime = m.runtime;
+  return { imdb, name: String(m.name || imdb), year: String(m.releaseInfo || m.year || ''), runtime };
 }
 
 /** v5.1: the 30-day KV-cached Cinemeta meta — the lazy /sub/v5 start has no
  *  title of its own, and the Lankan search boxes need one. A repeat poll costs
  *  ZERO subrequests for this leg. Best-effort: Cinemeta failure returns null
- *  and the search simply runs without the Lankan legs. */
+ *  and the search simply runs without the Lankan legs.
+ *  v5.2: carries the runtime (timing-trust scoring) and a pre-v5.2 cached
+ *  entry (no runtime field) is refreshed, not served. */
 async function metaOf(env, type, imdb) {
   const key = 'meta:' + type + ':' + imdb;
   const cached = await kvGet(env, key).catch(() => null);
   if (cached) {
-    try { const j = JSON.parse(cached); if (j && j.name) return j; } catch (e) { /* refetch */ }
+    try {
+      const j = JSON.parse(cached);
+      if (j && j.name && j.runtime !== undefined) return j;
+    } catch (e) { /* refetch */ }
   }
   try {
     const m = await cinemetaMeta(type, imdb, env);
-    if (m && m.name) { await kvPut(env, key, JSON.stringify(m)).catch(() => {}); return m; }
+    if (m && m.name) { await kvPut(env, key, JSON.stringify(m), META_TTL_S).catch(() => {}); return m; }
   } catch (e) { /* best-effort */ }
   return null;
 }
@@ -504,8 +567,8 @@ function pickHumanSub(results, lang) {
 async function publishDoneJob(env, jobId, siText, siToken, enText, enToken, extra) {
   await publishSrt(env, siText, { token: siToken, permanent: true });
   if (enToken && enText) await publishSrt(env, enText, { token: enToken, permanent: true });
-  await kvPut(env, 'subjob:' + siToken, jobId);
-  if (enToken) await kvPut(env, 'subjob:' + enToken, jobId);
+  await kvPut(env, 'subjob:' + siToken, jobId, ARTIFACT_MAP_TTL_S);
+  if (enToken) await kvPut(env, 'subjob:' + enToken, jobId, ARTIFACT_MAP_TTL_S);
   const job = { id: jobId, status: 'done', siToken, enToken: enToken || null, updatedAt: Date.now(), ...extra };
   await putJob(env, job);
   return job;
@@ -583,13 +646,18 @@ async function ensureSubtitleJob(env, ctx, params) {
   // v5.1: the Lankan search boxes need a title + year — resolve once via
   // Cinemeta (KV-cached 30 days) when the caller passed none, so the lazy
   // /sub/v5 start searches the same Lankan hits the listing found.
+  // v5.2: the runtime rides along (timing-trust scoring) — the listing path
+  // resolves the SAME meta, so listing and job paths now agree on title AND
+  // year AND runtime.
   let titleHint = String(params.title || '').slice(0, 200);
   let yearHint = String(params.year || '').slice(0, 4);
-  if (!titleHint || !yearHint) {
+  let runtimeMin = 0;
+  {
     const meta = await metaOf(env, type, imdb);
     if (meta) {
       if (!titleHint) titleHint = String(meta.name || '').slice(0, 200);
       if (!yearHint) yearHint = String(meta.year || '').slice(0, 4);
+      runtimeMin = Number(meta.runtime) || 0;
     }
   }
   const wantOs = langInfo.osCode === 'eng' ? ['eng'] : [langInfo.osCode, 'eng'];
@@ -600,11 +668,18 @@ async function ensureSubtitleJob(env, ctx, params) {
     subsourceKey: String(params.subsourceKey || '').trim(),
     fresh: !!params.fresh,
   });
-  const humanCandidates = (fleet.byLang[langInfo.osCode] || []).slice(0, 4);
+  // v5.2 EPISODE RULE (the wrong-episode fix, identical to the listing's): for
+  // an episode request the human path accepts ONLY episode-proven candidates;
+  // episode-unproven Sinhala files are skipped in favour of the episode-exact
+  // English translation below.
+  const isEpisodeReq = type === 'series' && season > 0 && episode > 0;
+  const humanCandidates = (fleet.byLang[langInfo.osCode] || [])
+    .filter((c) => !(isEpisodeReq && c.episodeGate !== 'exact'))
+    .slice(0, 4);
 
   for (const cand of humanCandidates) {
     try {
-      const siText = await fetchUpstreamSub(cand.url, { extraHosts });
+      const siText = await fetchUpstreamSub(cand.url, { extraHosts, season, episode });
       const cues = parseSrtCues(siText);
       if (cues.length < MIN_CUES) continue; // a stub file — try the next provider
       // v5.1: upstream mislabel guard — a "Sinhala" file that is really
@@ -614,19 +689,62 @@ async function ensureSubtitleJob(env, ctx, params) {
           'file labeled ' + langInfo.osCode + ' fails the script check — skipped, next candidate');
         continue;
       }
-      await publishSrt(env, siText, { token: siToken, permanent: true });
-      await kvPut(env, 'subjob:' + siToken, jobId);
+      // v5.2: timing-trust validation — a truncated / wrong-cut / forced-only
+      // file must not be published when a plausible file may exist elsewhere
+      const tStats = cueStats(cues);
+      const plaus = timingPlausibility(tStats, runtimeMin * 60000);
+      if (!plaus.ok && humanCandidates.indexOf(cand) < humanCandidates.length - 1) {
+        recordEvent('source', cand.provider, 'timing-reject', null, 0,
+          'implausible timing for a ' + (runtimeMin || '?') + '-min runtime: ' + plaus.reasons[0]);
+        continue; // try the next candidate first
+      }
+      // v5.2 SAFE ALIGNMENT: when a trusted English reference for the SAME
+      // identity exists and the subrequest budget allows it, estimate a
+      // constant-offset / fps-drift correction and apply it ONLY when the
+      // confidence gates pass (timing.js refuses low-confidence guesses —
+      // the file is then served unshifted, never made worse).
+      let alignment = null;
+      let siTextOut = siText;
+      let outCues = cues;
+      const engRefs = (fleet.byLang.eng || []).filter((r) => r.url && r.url !== cand.url && !r.ai);
+      if (engRefs.length && budgetSnapshot().used <= 22) {
+        try {
+          const refText = await fetchUpstreamSub(engRefs[0].url, { extraHosts, season, episode });
+          const refCues = parseSrtCues(refText);
+          alignment = estimateTimingCorrection(cues, refCues);
+          recordEvent('timing', jobId, alignment.applied ? 'applied' : 'refused', null, 0,
+            alignment.method + ' ' + alignment.reason);
+          if (alignment.applied) {
+            outCues = applyTimingCorrection(cues, alignment);
+            siTextOut = reassembleSrt(outCues);
+          }
+        } catch (e) {
+          recordEvent('timing', jobId, 'error', null, 0, 'reference fetch failed — serving unshifted');
+        }
+      }
+      await publishSrt(env, siTextOut, { token: siToken, permanent: true });
+      await kvPut(env, 'subjob:' + siToken, jobId, ARTIFACT_MAP_TTL_S);
       const job = {
         id: jobId, type, imdb, season, episode, status: 'done', source: 'human',
-        provider: cand.provider, release: cand.release || '', cues: cues.length,
+        provider: cand.provider, release: cand.release || '', cues: outCues.length,
         siToken, enToken: null, model: null, createdAt: now,
         lang, quality: cand.ai ? 'ai-transcribed' : 'human', polishStatus: 'off',
         ai: !!cand.ai,
+        // v5.2 diagnostics: identity evidence + timing decision + stats
+        identity: cand.identity || null, episodeGate: cand.episodeGate || null,
+        timing: {
+          firstCueMs: tStats.firstMs, lastCueMs: tStats.lastMs, cues: tStats.count,
+          densityPerMin: tStats.densityPerMin, plausible: plaus.ok,
+          alignment: alignment ? {
+            applied: alignment.applied, offsetMs: alignment.offsetMs, rate: alignment.rate,
+            confidence: alignment.confidence, support: alignment.support, reason: alignment.reason,
+          } : null,
+        },
       };
       await putJob(env, job);
       await kvPut(env, 'paired:' + jobId, JSON.stringify({
-        jobId, status: 'done', source: 'human', cues: buildPairedCues(cues, null),
-      }));
+        jobId, status: 'done', source: 'human', cues: buildPairedCues(outCues, null),
+      }), ARTIFACT_MAP_TTL_S);
       return { job };
     } catch (e) { /* try the next provider */ }
   }
@@ -638,11 +756,16 @@ async function ensureSubtitleJob(env, ctx, params) {
   //    TheSubtitleDB + the Stremio addon, 2 subrequests each — NEVER the 4
   //    Lankan WP sites and NEVER the key-gated SubDL/Subsource. Total search
   //    cost of a cold full pivot: 1 combined pass + ≤6 fast probes.
+  //    v5.2: the source pick is timing-trust scored — a wrong-cut/wrong-fps
+  //    base loses to a plausible one, and when ≥2 English candidates are
+  //    affordable their cue-onset consensus (timing.js medoid) rejects the
+  //    outlier-timing file as a translation base.
   const pivots = pivotCandidatesFor(lang);   // si → [en, hi, ta, es, fr, ko, ja]; ta → [en, hi, si, …]
   const chain = chainOf(env, lang);
   let chosen = null, sourceText = null, sourceLang = 'en', lastErr = null;
   let searchFailures = [];                    // search legs that errored (infra)
   let hadAnyHit = humanCandidates.length > 0; // any subtitle hit anywhere
+  let timingNote = null;                      // v5.2: the consensus/outlier decision (job diagnostics)
   for (const srcLang of pivots) {
     const os = langOf(srcLang).osCode;
     // English (and the target itself, for the non-en target case) ride the
@@ -655,13 +778,42 @@ async function ensureSubtitleJob(env, ctx, params) {
         fresh: !!params.fresh,
       });
     if (srcFleet && Array.isArray(srcFleet.failed)) searchFailures = searchFailures.concat(srcFleet.failed);
-    const hits = (srcFleet.byLang[os] || []).slice(0, 3);
+    const hits = (srcFleet.byLang[os] || []).filter((h) => !h.forced).slice(0, 4);
     if (hits.length) hadAnyHit = true;
     for (const hit of hits) {
       try {
-        const text = await fetchUpstreamSub(hit.url, { extraHosts });
+        const text = await fetchUpstreamSub(hit.url, { extraHosts, season, episode });
         const cues = parseSrtCues(text);
         if (cues.length < MIN_CUES) continue; // stub — next candidate
+        // v5.2: timing plausibility of the translation base (a truncated or
+        // forced-only base would produce a truncated translation)
+        const plaus = timingPlausibility(cueStats(cues), runtimeMin * 60000);
+        if (!plaus.ok && hits.indexOf(hit) < hits.length - 1) {
+          recordEvent('source', hit.provider, 'timing-reject', null, 0,
+            'translation base implausible: ' + plaus.reasons[0]);
+          continue;
+        }
+        // v5.2: reference timing consensus — with ≥2 English candidates and a
+        // healthy budget, download ONE more reference and reject an outlier
+        if (os === 'eng' && hits.length >= 2 && hits.indexOf(hit) === 0 && budgetSnapshot().used <= 20) {
+          try {
+            const refText = await fetchUpstreamSub(hits[1].url, { extraHosts, season, episode });
+            const refCues = parseSrtCues(refText);
+            const cons = timingConsensus([
+              { label: 'primary', cues }, { label: 'reference', cues: refCues },
+            ]);
+            if (cons.outliers.indexOf('primary') >= 0) {
+              recordEvent('timing', jobId, 'consensus-outlier', null, 0,
+                'primary English base is a timing outlier — switching to the reference file');
+              timingNote = { consensus: cons.detail, switched: true };
+              chosen = hits[1];
+              sourceText = refText;
+              sourceLang = srcLang;
+              break;
+            }
+            timingNote = { consensus: cons.detail, switched: false };
+          } catch (e) { /* consensus is best-effort — keep the primary */ }
+        }
         chosen = hit;
         sourceText = text;
         sourceLang = srcLang;
@@ -704,9 +856,9 @@ async function ensureSubtitleJob(env, ctx, params) {
     return { notFound: true, error: 'source subtitle file unusable (' + enCues.length + ' cues)' };
   }
   await publishSrt(env, enText, { token: enToken, permanent: true });
-  await kvPut(env, 'entext:' + jobId, enText);
-  await kvPut(env, 'subjob:' + siToken, jobId); // /sub/<siToken>.srt → 202 progress
-  await kvPut(env, 'subjob:' + enToken, jobId); // /sub/<enToken>.srt → 200 now, always valid
+  await kvPut(env, 'entext:' + jobId, enText, INTERMEDIATE_TTL_S);
+  await kvPut(env, 'subjob:' + siToken, jobId, ARTIFACT_MAP_TTL_S); // /sub/<siToken>.srt → 202 progress
+  await kvPut(env, 'subjob:' + enToken, jobId, ARTIFACT_MAP_TTL_S); // /sub/<enToken>.srt → 200 now, always valid
 
   const batches = makeBatches(enCues.length);
   const job = existing && existing.status === 'translating'
@@ -718,18 +870,22 @@ async function ensureSubtitleJob(env, ctx, params) {
         batchDone: batches.map(() => false), startedAt: now, createdAt: now, error: null,
         // v4.1 two-stage + multi-language state; v5: the pivot source language
         lang, register, sourceLang, quality: 'base-nmt', polishStatus: 'pending',
+        // v5.2 diagnostics: the pivot decision trail (visible in the troubleshoot log)
+        identity: chosen.identity || 'imdb-exact', episodeGate: chosen.episodeGate || null,
+        pivotAi: !!chosen.ai, sourceTiming: timingNote,
       };
   job.lang = lang;
   job.register = register;
   job.sourceLang = sourceLang;   // v5 pivot: en | hi | ta/si | es | fr | ko | ja
   if (job.status !== 'done') { job.quality = job.quality || 'base-nmt'; job.polishStatus = job.polishStatus || 'pending'; }
+  if (timingNote) job.sourceTiming = timingNote;
   if (params.fresh || !existing || existing.status !== 'translating') {
     job.done = 0;
     job.total = batches.length;
     job.batchDone = batches.map(() => false);
     job.startedAt = now;
     job.error = null;
-    await kvPut(env, 'sidone:' + jobId, JSON.stringify(new Array(enCues.length).fill('')));
+    await kvPut(env, 'sidone:' + jobId, JSON.stringify(new Array(enCues.length).fill('')), INTERMEDIATE_TTL_S);
   }
   job.status = 'translating';
   await putJob(env, job);
@@ -738,6 +894,15 @@ async function ensureSubtitleJob(env, ctx, params) {
   if (!locked) return { job };
   const started = resumeTranslationJob(env, jobId).finally(() => releaseLock(env, jobId)).catch(() => {});
   return { job, started };
+}
+
+/** v5.2: how many multi-line source cues lost lines in the translation. */
+function joinedOf(enCues, reSi) {
+  let joined = 0;
+  for (let i = 0; i < enCues.length && i < reSi.length; i++) {
+    if (enCues[i].lines.length > 1 && reSi[i].lines.length < enCues[i].lines.length) joined++;
+  }
+  return joined;
 }
 
 /** Translate every unfinished batch through the failover chain, then validate +
@@ -780,19 +945,85 @@ async function resumeTranslationJob(env, jobId) {
       if (job.providers && job.providers.indexOf(r.provider) < 0) job.providers.push(r.provider);
       job.provider = r.provider;
       await putJob(env, job);
-      await kvPut(env, 'sidone:' + jobId, JSON.stringify(siTexts));
+      await kvPut(env, 'sidone:' + jobId, JSON.stringify(siTexts), INTERMEDIATE_TTL_S);
     });
 
-    // ── final validator: cue count identical + every timestamp byte-identical ──
+    // ── v5.2 TRANSLATION-INTEGRITY VALIDATOR ──────────────────────────────────
+    // The v5.1 rule "siTexts[i] || c.lines.join('\n')" silently shipped the
+    // ENGLISH source line inside the Sinhala file whenever a provider answer
+    // was empty. v5.2 NEVER substitutes English: empty/leaked cues are retried
+    // once through the failover chain, and if they are still bad the job fails
+    // HONESTLY (provider-failed) instead of publishing a corrupted file.
     const lang = job.lang || DEFAULT_LANG;
     const langInfo = langOf(lang);
-    const siCues = enCues.map((c, i) => ({ ts: c.ts, lines: String(siTexts[i] || c.lines.join('\n')).split('\n') }));
+    const isPassthrough = (t) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(String(t || ''));
+    const badIdx = [];
+    for (let i = 0; i < enCues.length; i++) {
+      const src = enCues[i].lines.join('\n');
+      const out = String(siTexts[i] || '');
+      if (isPassthrough(src)) continue;             // ♪ / [SFX] / (directions) pass through
+      if (!out.trim()) { badIdx.push(i); continue; } // EMPTY translation of a real cue
+      if (out.trim() === src.trim()) { badIdx.push(i); continue; } // untranslated English echo
+    }
+    if (badIdx.length) {
+      // one targeted retry of exactly the affected cues through the failover chain
+      recordEvent('provider', job.provider || 'chain', 'integrity-retry', null, 0,
+        badIdx.length + ' empty/leaked cues — retrying once through the failover chain');
+      try {
+        const retryItems = badIdx.map((i) => ({ i, text: enCues[i].lines.join('\n') }));
+        const rr = await translateBatchRobust(env, retryItems, { model: job.model, targetLang: lang, sourceLang: job.sourceLang || 'en' });
+        for (let k = 0; k < badIdx.length; k++) siTexts[badIdx[k]] = rr.texts[k];
+      } catch (re) { /* the second pass below decides honestly */ }
+      const stillBad = badIdx.filter((i) => {
+        const src = enCues[i].lines.join('\n');
+        const out = String(siTexts[i] || '');
+        return !out.trim() || (!isPassthrough(src) && out.trim() === src.trim());
+      });
+      if (stillBad.length) {
+        throw new Error('validator: ' + stillBad.length + ' cues came back empty or untranslated (English leakage) after a retry — refusing to publish a corrupted file');
+      }
+    }
+    // duplicate-loop detector: an LLM repeating ONE answer across many cues
+    // (a classic failure) even though the total count matches
+    {
+      let run = 1, maxRun = 1, runText = '';
+      for (let i = 1; i < siTexts.length; i++) {
+        const a = String(siTexts[i] || '').trim(), b = String(siTexts[i - 1] || '').trim();
+        if (a && a === b && !isPassthrough(a)) { run++; if (run > maxRun) { maxRun = run; runText = a.slice(0, 40); } }
+        else run = 1;
+      }
+      if (maxRun >= 6) {
+        throw new Error('validator: the provider repeated "' + runText + '" across ' + maxRun + ' consecutive cues (duplicate loop)');
+      }
+    }
+
+    // ── final validator: cue count identical + every timestamp byte-identical ──
+    const siCues = enCues.map((c, i) => ({ ts: c.ts, lines: String(siTexts[i] || '').split('\n') }));
     const siSrt = reassembleSrt(siCues);
     const reEn = parseSrtCues(enText);
     const reSi = parseSrtCues(siSrt);
     if (reSi.length !== reEn.length) throw new Error('validator: cue count changed (' + reEn.length + ' → ' + reSi.length + ')');
     for (let i = 0; i < reEn.length; i++) {
       if (reEn[i].ts !== reSi[i].ts) throw new Error('validator: timestamp changed at cue ' + (i + 1));
+    }
+    // v5.2: per-cue line-count integrity — repeated line LOSS is truncation.
+    // An MT engine occasionally joining a 2-line cue into 1 is documented and
+    // tolerated up to 10% of multi-line cues; beyond that the batch is broken.
+    {
+      let multi = 0, joined = 0;
+      for (let i = 0; i < reEn.length; i++) {
+        if (enCues[i].lines.length > 1) {
+          multi++;
+          if (reSi[i].lines.length < enCues[i].lines.length) joined++;
+        }
+      }
+      if (multi > 0 && joined / multi > 0.1) {
+        throw new Error('validator: line loss in ' + joined + '/' + multi + ' multi-line cues (truncation)');
+      }
+      if (multi > 0 && joined > 0) {
+        recordEvent('provider', job.provider || 'chain', 'line-join', null, 0,
+          joined + '/' + multi + ' multi-line cues joined (documented MT tolerance, ≤10%)');
+      }
     }
     // v4.1: the script check uses the TARGET language's script (si → Sinhala block,
     // ta → Tamil block, ja → CJK …) — Sinhala stays the default behaviour.
@@ -816,12 +1047,13 @@ async function resumeTranslationJob(env, jobId) {
     await publishSrt(env, enText, { token: job.enToken, permanent: true });
     await kvPut(env, 'paired:' + jobId, JSON.stringify({
       jobId, status: 'done', source: 'ai', cues: buildPairedCues(enCues, siTexts),
-    }));
+    }), ARTIFACT_MAP_TTL_S);
     job.status = 'done';
     job.done = job.total;
     job.error = null;
     job.quality = 'base-nmt';
     job.polishStatus = 'pending';
+    job.integrity = { emptyRetried: badIdx.length, lineJoins: joinedOf(enCues, reSi) };
     await putJob(env, job);
 
     // ── STAGE 2 (silent cinema upgrade): polish flagged cues, swap in place ──
@@ -926,12 +1158,15 @@ async function runCinemaPolish(env, jobId) {
       // else: keep the clean NMT draft for this cue (never corrupt the batch)
     }
     st.batchDone[b] = true;
-    await kvPut(env, 'polish:' + jobId, JSON.stringify(st));
+    await kvPut(env, 'polish:' + jobId, JSON.stringify(st), INTERMEDIATE_TTL_S);
   }
 
   // swap in place — ONLY after the full validator passes again
   const finalTexts = siTexts.map((t, i) => (st.fixed[i] !== undefined ? st.fixed[i] : t));
-  const siCues = enCues.map((c, i) => ({ ts: c.ts, lines: String(finalTexts[i] || c.lines.join('\n')).split('\n') }));
+  // v5.2: no English fallback in the swap either — an empty draft cue stays
+  // empty (it was already validated at publish time) rather than reverting
+  // to the English source line inside the Sinhala file.
+  const siCues = enCues.map((c, i) => ({ ts: c.ts, lines: String(finalTexts[i] || '').split('\n') }));
   const siSrt = reassembleSrt(siCues);
   const reEn = parseSrtCues(enText);
   const reSi = parseSrtCues(siSrt);
@@ -939,12 +1174,31 @@ async function runCinemaPolish(env, jobId) {
   for (let i = 0; i < reEn.length; i++) {
     if (reEn[i].ts !== reSi[i].ts) return;
   }
+  // v5.2: the polish must never DEGRADE the base — same script-ratio rule the
+  // publish validator applies. A polished file with less target script than the
+  // base is a corrupted polish: keep the base, mark the polish failed.
+  {
+    const scriptRe = scriptReOf(lang) || SINHALA_RE;
+    let meaningful = 0, ok = 0;
+    for (const t of finalTexts) {
+      if (t && t.replace(/[-\u2013#\s.,!?'"\u2026:;]/g, '').length >= 2) {
+        meaningful++;
+        if (scriptRe.test(t)) ok++;
+      }
+    }
+    if (meaningful > 0 && ok / meaningful < 0.6) {
+      job.polishStatus = 'failed';
+      job.polishError = 'polished output failed the script-ratio check — base .srt kept';
+      await putJob(env, job).catch(() => {});
+      return;
+    }
+  }
   const cleanSi = toCleanSrt(siSrt).text;
   await publishSrt(env, cleanSi, { token: job.siToken, permanent: true, force: true });
-  await kvPut(env, 'sidone:' + jobId, JSON.stringify(finalTexts));
+  await kvPut(env, 'sidone:' + jobId, JSON.stringify(finalTexts), INTERMEDIATE_TTL_S);
   await kvPut(env, 'paired:' + jobId, JSON.stringify({
     jobId, status: 'done', source: 'ai', cues: buildPairedCues(enCues, finalTexts),
-  }));
+  }), ARTIFACT_MAP_TTL_S);
   job.quality = 'cinema-polished';
   job.polishStatus = 'done';
   await putJob(env, job);
@@ -1030,7 +1284,7 @@ async function translateDirectSub(env, ctx, srtText, opts) {
     const jobId0 = 'direct:' + contentToken0 + ':en';
     const enToken0 = await deterministicToken('en', jobId0);
     await publishSrt(env, clean.text, { token: enToken0, permanent: true });
-    await kvPut(env, 'subjob:' + enToken0, jobId0);
+    await kvPut(env, 'subjob:' + enToken0, jobId0, ARTIFACT_MAP_TTL_S);
     const job0 = { id: jobId0, type: 'direct', imdb: null, season: 0, episode: 0, status: 'done',
       source: 'human', provider: 'supplied', release: o.name || 'cast-subs', cues: enCues.length,
       siToken: enToken0, enToken: enToken0, lang: 'en', quality: 'human', polishStatus: 'off', createdAt: Date.now() };
@@ -1048,7 +1302,7 @@ async function translateDirectSub(env, ctx, srtText, opts) {
   const existing = await getJob(env, jobId);
   if (existing && existing.status === 'done' && !o.fresh) return { job: existing, cached: true };
 
-  await kvPut(env, 'entext:' + jobId, clean.text);
+  await kvPut(env, 'entext:' + jobId, clean.text, INTERMEDIATE_TTL_S);
   await publishSrt(env, clean.text, { token: await deterministicToken('en', jobId), permanent: true });
   const enToken = await deterministicToken('en', jobId);
   const siToken = await deterministicToken('si', jobId);
@@ -1061,8 +1315,8 @@ async function translateDirectSub(env, ctx, srtText, opts) {
     lang, register, quality: 'base-nmt', polishStatus: 'pending',
   };
   await putJob(env, job);
-  await kvPut(env, 'subjob:' + siToken, jobId);
-  await kvPut(env, 'subjob:' + enToken, jobId);
+  await kvPut(env, 'subjob:' + siToken, jobId, ARTIFACT_MAP_TTL_S);
+  await kvPut(env, 'subjob:' + enToken, jobId, ARTIFACT_MAP_TTL_S);
   const locked = await acquireLock(env, jobId);
   if (!locked) return { job };
   const started = resumeTranslationJob(env, jobId).finally(() => releaseLock(env, jobId)).catch(() => {});
@@ -1070,8 +1324,8 @@ async function translateDirectSub(env, ctx, srtText, opts) {
 }
 
 export {
-  PIPELINE_VERSION, SCHEMA_VER, errorJobIsStale,
-  jobIdOf, JOB_ID_RE, deterministicToken, getJob, putJob, kvGet, kvPut,
+  PIPELINE_VERSION, SCHEMA_VER, errorJobIsStale, TOKEN_SCHEMA,
+  jobIdOf, JOB_ID_RE, deterministicToken, getJob, putJob, kvGet, kvPut, metaOf,
   acquireLock, releaseLock, heartbeatLock,
   cinemetaResolve, cinemetaMeta, flattenLikeAnantPlay, parseTsMs, buildPairedCues,
   makeBatches, runPool, ensureSubtitleJob, resumeTranslationJob, getPaired, jobForToken,

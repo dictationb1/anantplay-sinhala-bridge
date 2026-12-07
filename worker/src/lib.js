@@ -293,6 +293,48 @@ function pickBestEntry(entries) {
   return best;
 }
 
+/** v5.2: episode evidence of an archive entry NAME (SxxExx · NxM · eNN).
+ *  Returns {season, episode} or null. Anchored the same way as identity.js so
+ *  "S01E23" can never match a request for episode 2. */
+function entryEpisodeEvidence(name) {
+  const n = String(name || '');
+  let m = /s(\d{1,2})[\s._*-]*e(\d{1,3})(?!\d)/i.exec(n);
+  if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+  m = /(?<!\d)(\d{1,2})x(\d{1,3})(?!\d)/.exec(n);
+  if (m) return { season: Number(m[1]), episode: Number(m[2]) };
+  m = /(?:^|[\s._(\[-])e(?:p(?:isode)?)?[\s._-]*(\d{1,3})(?!\d)/i.exec(n);
+  if (m) return { season: 0, episode: Number(m[1]) };
+  return null;
+}
+
+/** v5.2: episode/language-aware archive entry selection — NEVER first-entry-wins
+ *  when the pack carries several subtitle entries. want: {season, episode}.
+ *  Order of preference:
+ *    1. entries whose filename carries EXACT SxxExx evidence (when requested);
+ *    2. entries with NO episode evidence (a movie file inside a season pack
+ *       folder, a plain "title.si.srt");
+ *    3. entries with OTHER episode evidence — LAST, never above 1–2 (the wrong
+ *       episode is the wrong subtitle even when it is the only named one).
+ *  Traversal/__MACOSX/dotfile rejection is isSubtitleEntry's, unchanged. */
+function pickBestEntryFor(entries, want) {
+  const subs = entries.filter((e) => isSubtitleEntry(e.name) && e.usize <= MAX_UNCOMPRESSED_BYTES);
+  if (!subs.length) return null;
+  const s = Number(want && want.season) || 0;
+  const ep = Number(want && want.episode) || 0;
+  if (!(s > 0 && ep > 0)) return pickBestEntry(subs); // not an episode request
+  const exact = [], none = [], other = [];
+  for (const e of subs) {
+    const ev = entryEpisodeEvidence(e.name);
+    if (!ev) none.push(e);
+    else if (ev.season === s && ev.episode === ep) exact.push(e);
+    else other.push(e);
+  }
+  const pool = exact.length ? exact : (none.length ? none.concat(other) : other);
+  let best = pool[0];
+  for (const e of pool) if (entryRank(e) > entryRank(best)) best = e;
+  return best;
+}
+
 /** Read a ReadableStream with a hard byte cap (zip/gzip-bomb guard). */
 async function readStreamCapped(stream, maxBytes) {
   if (!stream || typeof stream.getReader !== 'function') {
@@ -359,10 +401,12 @@ async function inflateEntry(bytes, entry) {
   return readStreamCapped(stream, MAX_UNCOMPRESSED_BYTES);
 }
 
-/** Extract the best .srt/.vtt from a ZIP (Uint8Array) → {bytes, name} or null. */
-async function unzipBest(zipBytes) {
+/** Extract the best .srt/.vtt from a ZIP (Uint8Array) → {bytes, name} or null.
+ *  v5.2: `want` ({season, episode}) selects the entry matching the requested
+ *  episode from season packs — never first-entry-wins. */
+async function unzipBest(zipBytes, want) {
   const entries = zipEntries(zipBytes);
-  const best = pickBestEntry(entries);
+  const best = want ? pickBestEntryFor(entries, want) : pickBestEntry(entries);
   if (!best) return null;
   const bytes = await inflateEntry(zipBytes, best);
   return { bytes, name: best.name };
@@ -780,6 +824,11 @@ function stremioOsBase(env) {
 
 async function stremioOsSearch(type, imdb, season, episode, langs, env, timeoutMs) {
   const want = langs && langs.length ? langs : ['sin', 'eng'];
+  // v5.2 FIX (the 0→1 coercion): a series request WITHOUT season/episode
+  // identity must NOT silently query S01E01 — that answers E01 files which
+  // would be wrong-episode rows for every other episode of the show. With no
+  // episode identity there are no episode-specific rows from this source.
+  if (type === 'series' && (!(Number(season) > 0) || !(Number(episode) > 0))) return [];
   const path = (type === 'series'
     ? 'series/' + imdb + ':' + Math.max(1, season || 1) + ':' + Math.max(1, episode || 1)
     : 'movie/' + imdb) + '.json';
@@ -873,11 +922,13 @@ async function pirateLkSearch(imdb, titleHint) {
   }
 }
 
-/** gunzip / unzip / passthrough → raw subtitle bytes + entry name. All paths capped. */
-async function decompressAny(bytes) {
+/** gunzip / unzip / passthrough → raw subtitle bytes + entry name. All paths capped.
+ *  v5.2: `opts.want` ({season, episode}) drives episode-aware ZIP entry selection. */
+async function decompressAny(bytes, opts) {
+  const want = opts && opts.want;
   if (isGzip(bytes)) return { bytes: await gunzipCapped(bytes), name: '' };
   if (isZip(bytes)) {
-    const best = await unzipBest(bytes);
+    const best = await unzipBest(bytes, want);
     if (!best) throw new Error('no subtitle entry inside zip');
     return { bytes: best.bytes, name: best.name };
   }
@@ -911,7 +962,7 @@ async function fetchUpstreamSub(url, opts) {
     } catch (e) { /* not a URL — assertSafeUpstreamUrl will reject it */ }
   }
   const got = await safeFetchBytes(url, { ...o, allowHttp });
-  const data = await decompressAny(got.bytes);
+  const data = await decompressAny(got.bytes, { want: { season: o.season, episode: o.episode } });
   const text = new TextDecoder('utf-8', { fatal: false }).decode(data.bytes);
   return toCleanSrt(text).text;
 }
@@ -964,6 +1015,7 @@ export {
   MAX_B64_CHARS, MAX_REDIRECTS, UPSTREAM_TIMEOUT_MS, CACHE_STORE_ORIGIN, DEFAULT_ALLOWED_HOSTS,
   SOURCE_TIMEOUT_MS, BROWSER_UA, TOKEN_RE, V5_TOKEN_RE, V5_TOKEN_PREFIX,
   hexOf, sha256Hex, isGzip, isZip, zipEntries, isSubtitleEntry, entryRank, pickBestEntry,
+  pickBestEntryFor, entryEpisodeEvidence,
   readStreamCapped, readResponseCapped, gunzipCapped, inflateEntry, unzipBest, toCleanSrt,
   parseSrtCues, reassembleSrt, isPrivateHost, hostAllowed, assertSafeUpstreamUrl, safeFetchBytes,
   fetchPinnedPage, readPageText,

@@ -1,4 +1,4 @@
-# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.1.0 (ONE URL · update-proof · official-AnantPlay native)
+# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.2.0 (ONE URL · update-proof · official-AnantPlay native)
 
 **One URL. Every device. Official AnantPlay unmodified.**
 
@@ -17,7 +17,7 @@ so official app updates keep working by design.
 2. **The unified human-subtitle fleet** behind that one URL — ranked:
    **PirateLK → Zoom → Baiscope → SubZ** (Sri Lankan human Sinhala) → **OpenSubtitles** →
    **TheSubtitleDB** (no key — including its **Whisper `ai_transcribed` files**) → **SubDL / Subsource**
-   (the viewer's own key) → **auto-translation**. Every leg bounded to 4 s, `Promise.allSettled`,
+   (the viewer's own key) → **auto-translation**. Every leg bounded to 2.5 s, `Promise.allSettled`,
    robots.txt honoured, per-title KV-cached for 6 h.
 3. **Multi-language pivot** (the "No English Subtitles Found" fix): no Sinhala/Tamil anywhere?
    The pipeline takes the best **English** file — including TheSubtitleDB's Whisper-transcribed
@@ -49,6 +49,51 @@ so official app updates keep working by design.
    sites (`srilanka_sites.json`) — zero duplicate ids/urls, 100 % clean against v2.27.1's strict
    *Add an index by link* check (#38). The Setup tab has 1-tap copy buttons for **all three URLs**
    (Subtitle Addon, Sri Lanka TV & Sites Index, Bridge Combined Index).
+
+## What v5.2 fixes (the wrong-movie / wrong-episode / desync / partial-translation release)
+
+1. **Identity discipline (wrong movie, never again the auto-pick).** Every Lankan adapter
+   (PirateLK/Zoom/Baiscope/SubZ) now applies ONE admission rule: when a post prints tt ids the
+   REQUESTED id must be among them; with no ids a **strong title+year match** (all
+   stopword-filtered tokens, sequel-number aware — "Dune: Part Two" ≠ "Dune", year must be EQUAL,
+   one-word titles need year evidence) is the only fallback; a post with no identity evidence at
+   all can never appear. Zoom additionally gained the tt gate it never had, plus a fix for its
+   post-link regex that could never match a real zoom.lk URL (the leg was silently dead).
+   Below-threshold rows are **omitted entirely** so the English-translation fallback wins.
+2. **Episode discipline (wrong episode, never again the auto-pick).** For an episode request the
+   listing and the lazy job path accept only **episode-proven** rows (SxxExx / NxM /
+   season+episode evidence in slug/title/release); season packs and unproven posts are omitted in
+   favour of the episode-exact auto-translation. Season-pack **ZIP entry selection** picks the
+   entry matching the requested episode (never first-entry-wins). The Stremio-OS source no
+   longer coerces a series-without-episode into a silent S01E01 query. `?season=?episode=` query
+   params can no longer override the id segment identity.
+3. **Translation integrity.** Multi-line/two-speaker cues survive **every** provider parser; an
+   empty or untranslated answer is retried once and then **fails honestly** — the English source
+   line is never shipped inside the Sinhala file; duplicate-loop and per-cue line-loss
+   detectors guard the publish; the polish stage keeps the base whenever its own output would
+   degrade it.
+4. **Timing trust (within the architecture truth: the Worker never hears the audio).** Candidates
+   are scored for runtime coverage / cue density / first-dialogue time; reference **timing
+   consensus** rejects outlier-timing translation bases; and a **safe alignment** step estimates
+   constant-offset and fps-drift corrections between a human Sinhala file and a trusted reference
+   for the same identity — applied only above strict confidence gates (z-score ≥ 6, ≥ 60 % onset
+   support, bounded offsets/rates), refused on sparse dialogue, wrong-episode references, or
+   already-correct files, with every decision logged. This is NOT voice sync — per-stream
+   offsets of an intro-cut stream can only be applied in the player.
+5. **Version-bumped artifacts (`schemaVer 52` / `TOKEN_SCHEMA v52`).** Fixed subtitles ship
+   under NEW token URLs, so AnantPlay's permanent per-URL download cache can never trap a user
+   on a pre-fix file; pre-v5.2 job records, search caches and artifacts are stale by definition.
+6. **The per-title troubleshoot log** (`GET /api/troubleshoot` + Dashboard Tab 4): one
+   privacy-scrubbed Markdown/JSON log per problem title — identity received, every source
+   accept/reject decision, the chosen file with timing statistics and any alignment decision,
+   translation integrity, 202 timings, and a **suspected-layer verdict** (bridge / source-file /
+   translation / **app-side** / unknown) with the exact owner checklist. See
+   `docs/TROUBLESHOOTING.md`.
+7. **Cost guards + upstream patches.** The expensive endpoints (transcribe, publish, fetch-sub,
+   subs-direct, diag probe, lazy job starts) are rate-guarded per hour (configurable by env var
+   NAME, optional `ADMIN_SECRET` bypass — contract paths are never limited); and the
+   `pr-patch/` set grew to SIX `git apply --check`-verified patches against AnantPlay current
+   HEAD (v2.28.0), documented in `docs/ANANTPLAY_UPSTREAM_ISSUES.md`.
 
 The v4.1 engine stays underneath: two-stage delivery (base-NMT playable immediately → silent
 cinema polish swap), legitimate multi-provider failover `translate-pa (off by default) → azure →
@@ -103,6 +148,7 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 | `GET /api/resolve` · `/api/status` · `/health` | Cinemeta resolve; storage + chains + the 9-source fleet + whisper providers (booleans only); loud storageWarn when KV is missing |
 | `GET /api/diag` | **the 1-tap Troubleshoot & Report log** (Dashboard Tab 4): runtime `kvBound`/`aiBound`, provider circuit breakers (`ok`/`tripped` + cooldown), the 9 adapters' last-seen status (bounded 25-event ring), optional `?probe=tt…\|title` dry per-source check (HTTP codes, latencies, the 35 s AnantPlay budget). **Zero keys/tokens/IPs** — pattern-scrubbed + env-value-redacted |
 | `GET /api/search` · `POST /api/fetch-sub` · `POST /api/publish-srt` | kept from v2.1/v4 (server-side UA, gz/zip extraction, real .srt publishing) |
+| `GET /api/troubleshoot` | **v5.2**: the per-title troubleshoot log (JSON or `&format=md`) — identity, per-source decisions, timing stats, integrity, the suspected-layer verdict. Rate-guarded (default 12/h; `RATE_TROUBLESHOOT_PER_HOUR`, `ADMIN_SECRET` bypass). See `docs/TROUBLESHOOTING.md` |
 | `GET /index.json` · `/sites.json` · `/deeplinks.json` | AnantPlay "Add source" catalogs (live-host generated, v2.27.1-validator clean). `/index.json` = bridge sites + deeplinks **and** the Sri Lanka TV playlist (`sl-iptv-all`, category + language m3u) + official live sites (`sl-official-live-sites`) |
 
 ## Supported languages (18, `?lang=` API)
@@ -122,16 +168,20 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 | `worker/src/providers.js` | translate-pa · Azure · Google v3 · Gemini · Workers AI + failover + 10-min breakers |
 | `worker/src/cinema.js` | register decision, cue flagger, two-input polish prompt, per-cue validator |
 | `worker/src/languages.js` | the 18-language registry + the pivot order |
-| `worker/src/lib.js` | SSRF-safe fetch (+ `fetchPinnedPage` per-hop pinned page reads), SRT/ZIP/GZ/VTT parsing, storage, token codec |
+| `worker/src/lib.js` | SSRF-safe fetch (+ `fetchPinnedPage` per-hop pinned page reads), SRT/ZIP/GZ/VTT parsing, storage, token codec, episode-aware ZIP entry selection |
+| `worker/src/identity.js` | **v5.2**: the shared identity discipline — strong title+year match, episode gate, forced/HI + fps evidence |
+| `worker/src/timing.js` | **v5.2**: cue statistics, timing plausibility, onset-profile consensus, the SAFE constant-offset/fps-drift alignment engine |
+| `worker/src/guards.js` | **v5.2**: the per-hour cost guards for the expensive endpoints (+ optional `ADMIN_SECRET`) |
+| `worker/src/trouble.js` | **v5.2**: the per-title troubleshoot log (`/api/troubleshoot`) + the verdict engine |
 | `worker/src/diag.js` | **v5.1**: `/api/diag` — health body, provider breakers, the dry `?probe=` engine, the scrubbed response |
 | `worker/src/ring.js` | **v5.1**: the bounded 25-event diagnostic ring + the secret scrubbers (zero imports) |
 | `local-server/server.py` | pure-stdlib LAN server (manifest + listing + human tokens + Groq transcribe + `/api/diag` parity) |
 | `bridge-ui/public/` | the 4-tab dashboard: Setup · Pre-translate · Whisper/Upload · **Troubleshoot & Report** (textContent-only) |
 | `lab/verify_worker_v5_e2e.mjs` | **v5 live lab**: manifest + listing + 202→200 ZWJ + v2.27.1 validators + SSRF + whisper + `/api/diag` (51 assertions) |
 | `lab/verify_worker_v4_e2e.mjs` · `verify_worker_v41_e2e.mjs` · `verify_worker_e2e.mjs` | the v4 / v4.1 / v3 live labs (27 / 35 / 30 assertions) |
-| `pr-patch/` | two `git apply --check`-verified patches against AnantPlay **v2.27.1** HEAD |
-| `tests/` | worker 60 · pipeline 61 · providers 38 · security 57 · v41 16 · v50 26 · **diag 19 · ui 14** · fixtures 18 = **309 checks** + 32 python (local server incl. /api/diag) + 5 python (CI workflow) |
-| `docs/` | `RELEASE_REPORT_v5.1.md`, `RELEASE_REPORT_v5.0.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
+| `pr-patch/` | **six** `git apply --check`-verified patches against AnantPlay current HEAD (**v2.28.0**) — year-aware IMDb lookup, year-scoped remembered picks, subtitle-cache TTL, episode-parsing boundaries + the two existing ones. See `docs/ANANTPLAY_UPSTREAM_ISSUES.md` |
+| `tests/` | worker 60 · pipeline 61 · providers 38 · security 57 · v41 16 · v50 26 · v51 31 · diag 19 · ui 20 · fixtures 18 + **v5.2: identity 39 · episode 26 · integrity 25 · timing 28 · version 41** = **505 checks** + 32 python (local server) + 5 python (CI workflow) |
+| `docs/` | `TROUBLESHOOTING.md` (**v5.2**), `ANANTPLAY_UPSTREAM_ISSUES.md` (**v5.2**), `RELEASE_REPORT_v5.1.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
 
 ## Security model (hardened baseline, re-verified)
 
@@ -151,23 +201,33 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
   `innerHTML`); the repo carries zero `AIza…` literals (CI enforces it).
 - Worker default export exposes **functions only** (workerd boot law), and
   `wrangler deploy --dry-run` is a CI gate.
+- **v5.2 cost guards**: the expensive non-contract endpoints are limited per UTC hour
+  (`RATE_TRANSCRIBE_PER_HOUR` 4 · `RATE_PUBLISH_PER_HOUR` 30 · `RATE_FETCHSUB_PER_HOUR` 30 ·
+  `RATE_SUBSDIRECT_PER_HOUR` 12 · `RATE_TROUBLESHOOT_PER_HOUR` 12 · `RATE_PROBE_PER_HOUR` 12 ·
+  `RATE_JOBSTART_PER_HOUR` 240). The AnantPlay contract paths (listing, `/sub/` downloads,
+  manifest, health) are NEVER limited; `ADMIN_SECRET` (optional) + `X-Admin-Secret` bypasses
+  every guard for the owner's own tooling. Guards fail OPEN on storage errors (availability
+  first) and store only global hourly counters — no client identifiers.
+- **v5.2 storage TTLs**: `entext:`/`sidone:` 7 days · `paired:`/`polish:`/`subjob:`/`meta:`/
+  `ctx:` 30 days · `hum:` searches 6 h · `lock:` 95 s · error jobs 60 s (no-source 15 min) ·
+  finished artifacts (KV `sub:`) permanent. Pre-v5.2 keys without these TTLs simply expire by
+  the schema-bypass rules instead.
 
 ## Verify everything yourself
 
 ```sh
 npm ci
 npm run scan:secrets                                                    # zero AIza…/gsk_… literals
-node tests/run-all.js                                                  # 309 PASS / 0 FAIL
+node tests/run-all.js                                                  # 505 PASS / 0 FAIL
 python3 -m unittest discover -s tests -p 'local_server_test.py' -v    # 32 OK (real HTTP incl. /api/diag)
 python3 -m unittest discover -s tests -p 'ci_workflow_test.py' -v     # 5 OK (yaml.safe_load + gates)
 ./node_modules/.bin/wrangler deploy --dry-run                          # EXIT 0
 node lab/verify_worker_v5_e2e.mjs                                     # 44/44 (real workerd)
 node lab/verify_worker_v41_e2e.mjs                                    # 35/35
 node lab/verify_worker_v4_e2e.mjs                                     # 27/27
-# the upstream patches, against a fresh AnantPlay v2.27.1 clone:
-git clone --depth 1 --branch v2.27.1 https://github.com/AnantPlay/android.git /tmp/anantplay
-(cd /tmp/anantplay && git apply --check "$PWD/../anantplay-sinhala-bridge/pr-patch/01-noto-sans-tamil-font.patch" \
- && git apply --check "$PWD/../anantplay-sinhala-bridge/pr-patch/02-http202-retry-extension.patch" && echo PATCHES-OK)
+# the six upstream patches, against a fresh AnantPlay clone (current HEAD = v2.28.0):
+git clone --depth 1 https://github.com/AnantPlay/android.git /tmp/anantplay
+(cd /tmp/anantplay && for p in 01-noto-sans-tamil-font 02-http202-retry-extension 03-year-aware-imdb-lookup 04-year-scoped-remembered-picks 05-subtitle-cache-ttl 06-episode-parsing-boundaries; do git apply --check "$OLDPWD/pr-patch/$p.patch" && echo "OK $p"; done)
 ```
 
 All labs boot the real worker (`wrangler dev` = real `workerd` + simulated KV) with loopback

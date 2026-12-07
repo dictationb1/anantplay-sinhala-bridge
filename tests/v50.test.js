@@ -131,12 +131,12 @@ function mockV5(opts) {
 
 // ── §1 the manifest ───────────────────────────────────────────────────────────
 
-test('manifest: Stremio v3 shape — resources/types/idPrefixes/version 5.1.0', async () => {
+test('manifest: Stremio v3 shape — resources/types/idPrefixes/version 5.2.0', async () => {
   const m = manifestBody('https://x.example');
   assert.equal(m.resources[0], 'subtitles');
   assert.deepEqual(m.types, ['movie', 'series']);
   assert.deepEqual(m.idPrefixes, ['tt']);
-  assert.equal(m.version, '5.1.0');
+  assert.equal(m.version, '5.2.0');
   assert.ok(m.name && m.description.includes('සිංහල'));
   const res = await handleRequest(new Request(ORIGIN + '/manifest.json'), {});
   assert.equal(res.status, 200);
@@ -347,15 +347,23 @@ test('pivot order: target excluded, en first, hi second (languages.js)', () => {
 
 test('dedupeAndRank: URL + release dedupe, Lankan tier before global before ai', () => {
   const out = dedupeAndRank([
-    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5 },
-    { provider: 'piratelk', url: 'https://b/y.zip', release: 'Movie (2026) Piratelk', lang: 'sin', tier: 0, downloads: 0 },
-    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'dup url', lang: 'sin', tier: 1, downloads: 5 },
-    { provider: 'opensubtitles', url: 'https://c/z.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5 },
-    { provider: 'thesubtitledb', url: 'https://d/ai.gz', release: 'Whisper AI.srt', lang: 'sin', tier: 2, downloads: 99, ai: true },
+    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5, identity: 'imdb-exact' },
+    { provider: 'piratelk', url: 'https://b/y.zip', release: 'Movie (2026) Piratelk', lang: 'sin', tier: 0, downloads: 0, identity: 'imdb' },
+    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'dup url', lang: 'sin', tier: 1, downloads: 5, identity: 'imdb-exact' },
+    { provider: 'opensubtitles', url: 'https://c/z.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, downloads: 5, identity: 'imdb-exact' },
+    { provider: 'thesubtitledb', url: 'https://d/ai.gz', release: 'Whisper AI.srt', lang: 'sin', tier: 2, downloads: 99, ai: true, identity: 'imdb-exact' },
   ]);
   assert.equal(out.length, 3);
   assert.equal(out[0].provider, 'piratelk');
   assert.equal(out[out.length - 1].tier, 2);
+  // v5.2: a Lankan row with NO identity stamp is dropped entirely (the
+  // irrelevance cut-off — a pre-v5.2 cached artifact must never resurface)
+  const out2 = dedupeAndRank([
+    { provider: 'piratelk', url: 'https://b/y.zip', release: 'unstamped', lang: 'sin', tier: 0 },
+    { provider: 'opensubtitles', url: 'https://a/x.gz', release: 'Movie.2026.srt', lang: 'sin', tier: 1, identity: 'imdb-exact' },
+  ]);
+  assert.equal(out2.length, 1);
+  assert.equal(out2[0].provider, 'opensubtitles');
 });
 
 test('searchHumanSubs: never throws, groups by osCode, failed legs reported', async () => {
@@ -475,7 +483,7 @@ test('the ?lang= path: translating body now carries the deterministic sin entry'
 test('/health + /api/status: the v5 fields (sources, whisper, pivotOrder)', async () => {
   const m = mockV5();
   const h = await (await handleRequest(new Request(ORIGIN + '/health'), { SUBS_KV: kvMock(), GROQ_API_KEY: 'k' })).json();
-  assert.equal(h.version, '5.1.0');
+  assert.equal(h.version, '5.2.0');
   assert.equal(h.sources.length, 9);
   assert.equal(h.whisper.groq, true);
   assert.equal(h.whisper.workers_ai, false);

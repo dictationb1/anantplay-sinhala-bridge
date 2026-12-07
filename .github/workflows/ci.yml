@@ -64,6 +64,10 @@ jobs:
           node --check worker/src/languages.js
           node --check worker/src/cinema.js
           node --check worker/src/ring.js
+          node --check worker/src/identity.js
+          node --check worker/src/timing.js
+          node --check worker/src/guards.js
+          node --check worker/src/trouble.js
           node --check worker/src/sources.js
           node --check worker/src/transcribe.js
           node --check worker/src/diag.js
@@ -81,7 +85,8 @@ jobs:
           python3 -m py_compile local-server/server.py
 
       # The single source of truth: every *.test.js (worker, fixtures, pipeline,
-      # providers, security, v41, v50, diag, ui) — 309 checks, zero skipped.
+      # providers, security, v41, v50, v51, diag, ui + the v5.2 suites: identity,
+      # episode, integrity, timing, version) — 505 checks, zero skipped.
       - name: Offline test suite (node tests/run-all.js)
         run: node tests/run-all.js
 
@@ -93,14 +98,16 @@ jobs:
           python3 -m pip install --quiet pyyaml
           python3 -m unittest discover -s tests -p '*_test.py' -v
 
-      # Gate — the v5 upstream patches apply cleanly to Official AnantPlay v2.27.1
-      - name: pr-patch gates (git apply --check against AnantPlay v2.27.1)
+      # Gate — the v5.2 upstream patches apply cleanly to Official AnantPlay current HEAD
+      # (v2.28.0; verified 2026-12-07). Each patch also stacks in order 01→06.
+      - name: pr-patch gates (git apply --check against AnantPlay current HEAD)
         run: |
-          git clone --quiet --depth 1 --branch v2.27.1 https://github.com/AnantPlay/android.git /tmp/anantplay
+          git clone --quiet --depth 1 https://github.com/AnantPlay/android.git /tmp/anantplay
           cd /tmp/anantplay
-          git apply --check "$GITHUB_WORKSPACE/pr-patch/01-noto-sans-tamil-font.patch"
-          git apply --check "$GITHUB_WORKSPACE/pr-patch/02-http202-retry-extension.patch"
-          echo "OK — both v5 patches apply cleanly to AnantPlay v2.27.1"
+          for p in 01-noto-sans-tamil-font 02-http202-retry-extension 03-year-aware-imdb-lookup 04-year-scoped-remembered-picks 05-subtitle-cache-ttl 06-episode-parsing-boundaries; do
+            git apply --check "$GITHUB_WORKSPACE/pr-patch/$p.patch"
+            echo "OK — $p.patch applies to AnantPlay HEAD"
+          done
 
       # No Cloudflare credentials are needed: --dry-run only builds the bundle, validates
       # wrangler.toml ([assets] + SUBS_KV) and exits before any API call. On failure the

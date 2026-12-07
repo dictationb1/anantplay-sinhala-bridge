@@ -220,7 +220,9 @@ async function diagBody(env, request, url) {
     // v5.1: the LIVE subrequest accounting + the Lankan-source circuit breakers —
     // the two numbers the "no-source" lie died on (Phase 1: the v5.0 pivot loop
     // fired ~40 search requests and blew the 50-subrequest cap).
-    subrequests: budgetSnapshot(),
+    // v5.2: labelled honestly — the counter is isolate-CUMULATIVE since cold
+    // start (every fetch the isolate issued), NOT a per-request count.
+    subrequests: { ...budgetSnapshot(), scope: 'isolate-cumulative since cold start (not per request)' },
     sourceBreakers: sourceBreakerState(),
     events: ringEvents(),
     limits: { ringCap: diagLimits().ringCap, sourceTimeoutMs: limits().sourceTimeoutMs },

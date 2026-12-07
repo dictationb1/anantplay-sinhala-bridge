@@ -546,15 +546,17 @@ function buildTranslatePrompt(count, targetLang, sourceLang) {
     : 'Translate ' + (srcInfo ? srcInfo.english : src.toUpperCase()) + ' subtitles into natural, fluent, ' + langName + '. (The source is ' + (srcInfo ? srcInfo.english : src.toUpperCase()) + ', not English.)';
   return 'You are a professional movie subtitle translator. ' + sourceLine + '\n'
     + 'STRICT output rules:\n'
-    + '- Output EXACTLY one line per input line, in the format: <number>|<' + l.english + ' translation>\n'
-    + '- Keep the <number> unchanged. Never merge, split, reorder or skip lines.\n'
+    + '- Input lines look like <number>|<text>. Output EXACTLY one answer per input number, in the format: <number>|<' + l.english + ' translation>\n'
+    + '- A cue may span MULTIPLE lines (a "- A\n- B" two-speaker cue). Translate EVERY line of the cue, keep the same line order and the same line count, and keep them under the SAME number — continuation lines follow directly after the numbered first line.\n'
+    + '- Keep the <number> unchanged. Never merge, split, reorder or skip cues.\n'
     + '- Translate meaning and tone, not word-for-word. Use everyday ' + spokenName + '.\n'
     + '- Keep proper names (people, places, brands) in their common ' + l.english + ' transliteration when one exists, otherwise keep them in Latin script.\n'
     + '- If a line starts with "- " (a speaker dash), keep the dash: "- <translation>".\n'
     + '- Lines that are only music notes (#), punctuation or sound cues may be kept as-is.\n'
     + '- Never add quotes, explanations, notes or English duplicates.\n'
     + '- Never answer in English; every translated line must be ' + l.english + (isSi ? ' script.' : '.') + '\n'
-    + '\nNow translate these ' + count + ' numbered subtitle lines:\n';
+    + '- Never leave an answer empty; if you cannot translate a cue, output its number followed by a best-effort ' + l.english + ' rendering.\n'
+    + '\nNow translate these ' + count + ' numbered subtitle cues:\n';
 }
 
 async function geminiTranslateCues(env, cfg, items) {
@@ -593,7 +595,11 @@ async function geminiTranslateCues(env, cfg, items) {
       lastErr = new ProviderError('gemini', 502, 'empty answer (finishReason ' + (cand && cand.finishReason) + ')');
       continue;
     }
-    const map = isPolish ? parseNumberedMulti(text) : parseNumbered(text);
+    // v5.2: the BASE translation uses the multi-line-aware parser — a cue's
+    // continuation lines ("- A\n- B" two-speaker cues) must survive the round
+    // trip. A cue number that is MISSING entirely is still a hard error (the
+    // truncation/renumbering detector below fires on map.size / missing).
+    const map = parseNumberedMulti(text);
     const missing = [];
     for (const it of items) {
       const v = map.get(it.i);
@@ -665,11 +671,20 @@ async function workersAiTranslateCues(env, cfg, items) {
       throw new ProviderError('workers_ai', 502, String(e && e.message ? e.message : e));
     }
     if (!answer) throw new ProviderError('workers_ai', 502, 'empty answer');
-    const map = parseNumbered(answer);
+    // v5.2: multi-line-aware parse (two-speaker cues survive) + a MISSING cue
+    // is a hard ProviderError — the v5.1 code silently kept the ENGLISH source
+    // line, shipping English inside the Sinhala file. Failover/retry or an
+    // honest job error beats a corrupted file every time.
+    const map = parseNumberedMulti(answer);
+    const missing = [];
     for (let k = 0; k < chunk.length; k++) {
       const v = map.get(chunk[k].i);
-      out[s + k] = v === undefined ? chunk[k].text : v; // untranslated line keeps English (never a dropped cue)
+      if (v === undefined || v === '') missing.push(chunk[k].i);
     }
+    if (missing.length) {
+      throw new ProviderError('workers_ai', 502, 'missing lines: ' + missing.slice(0, 8).join(','));
+    }
+    for (let k = 0; k < chunk.length; k++) out[s + k] = map.get(chunk[k].i);
   }
   return out;
 }

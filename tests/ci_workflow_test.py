@@ -75,8 +75,16 @@ class TestCiWorkflow(unittest.TestCase):
             "node lab/verify_worker_v41_e2e.mjs",
             "node lab/verify_worker_v5_e2e.mjs",
             "git apply --check",
-            "01-noto-sans-tamil-font.patch",
-            "02-http202-retry-extension.patch",
+            "01-noto-sans-tamil-font",
+            "02-http202-retry-extension",
+            "03-year-aware-imdb-lookup",
+            "04-year-scoped-remembered-picks",
+            "05-subtitle-cache-ttl",
+            "06-episode-parsing-boundaries",
+            "node --check worker/src/identity.js",
+            "node --check worker/src/timing.js",
+            "node --check worker/src/guards.js",
+            "node --check worker/src/trouble.js",
         ):
             self.assertIn(needle, text, needle)
 

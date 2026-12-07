@@ -39,14 +39,18 @@ function osEntry(link, lang, name, dl) {
   return { IDSubtitleFile: '1', SubDownloadLink: link, SubLanguageID: lang, SubFileName: name, MovieReleaseName: name, SubFormat: 'srt', SubHearingImpaired: '0', SubBad: '0', SubDownloadsCnt: String(dl || 10) };
 }
 
-/** A mock Gemini: returns every input line prefixed with Sinhala script. */
+/** A mock Gemini speaking the FIXED v5.2 protocol: every numbered cue comes
+ *  back with Sinhala script, and MULTI-LINE cues keep every continuation line
+ *  under the same number (the v5.1 mock dropped them — the very bug v5.2 fixes). */
 function geminiOkBody(prompt) {
-  const lines = prompt.split('\n').filter((l) => /^\d+\|/.test(l));
-  const out = lines.map((l) => {
-    const m = /^(\d+)\|(.*)$/.exec(l);
-    return m[1] + '|සිංහල පරිවර්තනය ' + m[2];
-  }).join('\n');
-  return { candidates: [{ content: { parts: [{ text: out }] }, finishReason: 'STOP' }] };
+  const out = [];
+  let seenNumbered = false;
+  for (const line of prompt.split('\n')) {
+    const m = /^(\d+)\|(.*)$/.exec(line);
+    if (m) { seenNumbered = true; out.push(m[1] + '|සිංහල පරිවර්තනය ' + m[2]); continue; }
+    if (seenNumbered && line.trim()) out.push('සිංහල පරිවර්තනය ' + line); // a continuation line
+  }
+  return { candidates: [{ content: { parts: [{ text: out.join('\n') }] }, finishReason: 'STOP' }] };
 }
 
 /** Install the upstream mocks; returns a spy with call counters. */
