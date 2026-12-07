@@ -457,30 +457,39 @@ jobs:
 
       - name: Boot the emulator (KVM) and wait for sys.boot_completed
         shell: bash
+        timeout-minutes: 20
         run: |
           SDKROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           for d in "$SDKROOT/cmdline-tools/latest/bin" "$SDKROOT"/cmdline-tools/*/bin; do
             [ -d "$d" ] && export PATH="$d:$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH" && break
           done
+          fail() {
+            echo "::error title=boot::$1"
+            echo "--- adb devices"; adb devices -l || true
+            echo "--- emulator processes"; ps aux | grep -c '[e]mulator' || true
+            echo "--- emulator.log (tail)"; tail -40 emulator.log 2>/dev/null || echo "(no emulator.log)"
+            exit 1
+          }
           echo "adb=$(command -v adb) emulator=$(command -v emulator)"
-          echo "gpu: swiftshader_indirect; KVM: $(ls -l /dev/kvm 2>&1)"
-          nohup "$ANDROID_HOME/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
+          echo "KVM: $(ls -l /dev/kvm 2>&1)"
+          echo "accel: $("$SDKROOT/emulator/emulator" -accel-check 2>&1 | tail -3 || true)"
+
+          nohup "$SDKROOT/emulator/emulator" -avd ci33 -no-window -no-audio -no-boot-anim \
             -no-snapshot -gpu swiftshader_indirect -camera-back none -camera-front none \
-            -accel on -port 5554 > emulator.log 2>&1 &
-          adb wait-for-device || true
+            -port 5554 > emulator.log 2>&1 &
+          # `adb wait-for-device` blocks FOREVER when the emulator never
+          # registers, which burned ~40 min of a previous run. Always bound it.
+          timeout 240 adb wait-for-device || fail "adb never saw a device within 240s"
           booted=0
-          for i in $(seq 1 300); do
-            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; echo "booted after ${i}s"; break; fi
+          for i in $(seq 1 180); do
+            if [ "$(adb shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" = "1" ]; then booted=1; echo "booted after ${i} polls"; break; fi
             sleep 2
           done
-          if [ "$booted" != "1" ]; then
-            echo "::error title=boot::sys.boot_completed never became 1 after 600s"
-            tail -40 emulator.log
-            exit 1
-          fi
+          [ "$booted" = "1" ] || fail "sys.boot_completed never became 1 within 360s"
           adb shell input keyevent 82 || true
           adb shell settings put global window_animation_scale 0 || true
           adb shell settings put global transition_animation_scale 0 || true
+          echo "== devices"; adb devices -l
 
       - name: Install the patched APK and run the bridge scenarios
         shell: bash
