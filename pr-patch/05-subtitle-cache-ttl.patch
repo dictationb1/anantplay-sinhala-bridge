@@ -2,25 +2,42 @@ From: AnantPlay Sinhala Bridge <bridge@anantplay-si-subs>
 Subject: [PATCH 05/6] subtitle-cache-ttl
 
 SubFetch caches downloads per URL forever (no TTL, no invalidation). This adds
-an optional ttlMs parameter: an entry older than the TTL falls through to a
-fresh download that overwrites it. The existing call sites keep the old
-behaviour; the player can opt in with e.g. 14 days.
+a ttlMs parameter: an entry older than the TTL falls through to a fresh
+download that overwrites it.
+v5.2.1 (the no-op fix): the original patch defaulted every EXISTING call site
+to ttlMs=0 (permanent) and left the opt-in unused — a no-op. The no-arg-overload
+now routes through DEFAULT_TTL_MS = 14 days, so the cache actually expires
+without requiring any other app change; explicit callers can still pass 0 for
+the old permanent behaviour.
 ---
-
---- a/src/me/champdev/weblock/SubFetch.java	2026-12-07 08:38:52.961382340 +0000
-+++ b/src/me/champdev/weblock/SubFetch.java	2026-12-07 08:41:25.523860697 +0000
-@@ -39,10 +39,20 @@
+diff --git a/src/me/champdev/weblock/SubFetch.java b/src/me/champdev/weblock/SubFetch.java
+index f12b6a1..16b458a 100644
+--- a/src/me/champdev/weblock/SubFetch.java
++++ b/src/me/champdev/weblock/SubFetch.java
+@@ -37,12 +37,32 @@ final class SubFetch {
+         return fetch(http, url, encodingHint, lang, dir, 0, 0);
+     }
  
++    /**
++     * The cache TTL every EXISTING call site gets: 14 days. A fixed URL whose
++     * file was fixed upstream (a bridge re-translation under a corrected
++     * generation URL, a corrected upload) must not be served forever —
++     * v5.2.1: the original patch left the callers on the permanent cache (the
++     * TTL opt-in was never used anywhere), which was a no-op.
++     */
++    static final long DEFAULT_TTL_MS = 14L * 24 * 60 * 60 * 1000;
++
      /** For an episode (season, episode > 0) a zip holding a whole season gives that episode's file, never another one. */
      static Fetched fetch(SubOs.Http http, String url, String encodingHint, String lang, File dir, int season, int episode) throws IOException {
-+        return fetch(http, url, encodingHint, lang, dir, season, episode, 0);
++        return fetch(http, url, encodingHint, lang, dir, season, episode, DEFAULT_TTL_MS);
 +    }
 +
 +    /**
 +     * Cache entries expire: a fixed URL whose file was fixed upstream (a bridge
 +     * re-translation, a corrected upload) must not be served forever. Entries
 +     * older than {@code ttlMs} revalidate (the fresh download replaces them).
-+     * {@code ttlMs <= 0} keeps the old permanent-cache behaviour.
++     * {@code ttlMs <= 0} keeps the old permanent-cache behaviour (explicit
++     * callers only — the default route uses {@link #DEFAULT_TTL_MS}).
 +     */
 +    static Fetched fetch(SubOs.Http http, String url, String encodingHint, String lang, File dir, int season, int episode, long ttlMs) throws IOException {
          String key = sha1(episode > 0 ? url + "#" + season + "x" + episode : url);

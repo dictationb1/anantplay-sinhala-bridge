@@ -6,10 +6,11 @@ The remembered subtitle pick ("subPicks") is keyed by a year-stripped title
 replays for "Dune (1984)". The year from the page title now rides along in
 the "t:" key.
 ---
-
---- a/src/me/champdev/weblock/PlayerActivity.java	2026-12-07 08:38:52.961382340 +0000
-+++ b/src/me/champdev/weblock/PlayerActivity.java	2026-12-07 08:41:25.522860694 +0000
-@@ -2436,8 +2436,13 @@
+diff --git a/src/me/champdev/weblock/PlayerActivity.java b/src/me/champdev/weblock/PlayerActivity.java
+index 630cc23..d6575ae 100644
+--- a/src/me/champdev/weblock/PlayerActivity.java
++++ b/src/me/champdev/weblock/PlayerActivity.java
+@@ -2455,8 +2455,13 @@ public class PlayerActivity extends Activity {
          String imdb = in.getStringExtra("imdb");
          boolean hasImdb = imdb != null && !imdb.isEmpty() && !imdb.equals("null");
          if (hasImdb) keys.add(imdb + tail);
