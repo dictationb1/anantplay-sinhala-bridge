@@ -1087,6 +1087,23 @@ function validateTranslations(enCues, outCues, lang) {
   let joined = 0, leaked = 0;
   const wordyEn = /[A-Za-z]{2,}[^A-Za-z]*\s+[A-Za-z]{2,}|\b(the|and|you|that|this|with|have|will|what|for|not|but|they|his|her|she|are|was|were|did|from|your|just|know|about|like|then|when|now|here|there|been|said|each|which|their|would|could|should)\b/i;
   const reTarget = scriptReOf(lang);
+  // v5.2.1 (real-device false positive): an SFX / CC / music cue is passed
+  // through VERBATIM on purpose — `[GUNS COCKING]`, `♪ music ♪`, `(SIGHS)`,
+  // `[DOOR SLAMS]`. Those carry no dialogue to translate, so they must never
+  // count as "English leaking"; doing so rejected a perfectly good Sinhala
+  // translation and showed the owner "subtitles failed". Cue-level punctuation
+  // and sound tags only — any real Latin word disqualifies the exemption.
+  const nonDialogue = /^[\s\-–—~♪♫*#_.·…!?()[\]{}<>:;"'`|\/\\]*$|^\s*[[♪♫(（*#][^\p{L}]*[\]♪♫)）*#]?\s*$/u;
+  const isNonDialogueCue = (t) => {
+    const s = String(t || '').trim();
+    if (!s) return true;
+    // bracketed / parenthesised / music-noted spans with no sentence structure
+    if (/^[\[(（][^\])）]*[\])）]$/.test(s) && !/[.!?]\s*\S/.test(s)) return true;
+    if (/^[♪♫]/.test(s) || /[♪♫]$/.test(s)) return true;
+    if (nonDialogue.test(s)) return true;
+    // an all-caps tag such as [GUNS COCKING] or "GUNS COCKING" in brackets only
+    return /^[\[(][A-Z0-9 '\-–—:!?,.&/]+[\])]$/.test(s);
+  };
   for (let i = 0; i < enCues.length; i++) {
     const src = enCues[i], out = probeCues[i];
     if (!out) { joined += src.lines.length; continue; }
@@ -1096,7 +1113,7 @@ function validateTranslations(enCues, outCues, lang) {
     const enScore = (outText.match(/[A-Za-z]/g) || []).length;
     const allScore = (outText.match(/\p{L}/gu) || []).length + 1;
     const targetCarries = reTarget ? reTarget.test(outText) : true;
-    if (outText.length > 0 && (enScore / allScore) > 0.7 && wordyEn.test(outText) && !targetCarries) leaked++;
+    if (outText.length > 0 && (enScore / allScore) > 0.7 && wordyEn.test(outText) && !targetCarries && !isNonDialogueCue(outText)) leaked++;
   }
   if (joined > 0) reasons.push(joined + ' source line(s) missing in the translation');
   if (leaked > 0) reasons.push(leaked + ' cue(s) look untranslated/English-leaking');

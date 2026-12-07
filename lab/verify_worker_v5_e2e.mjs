@@ -286,14 +286,14 @@ async function main() {
     const health = await (await fetch(base + '/health')).json();
     check('/health: ok (NOT degraded) with SUBS_KV bound', health.ok === true && health.status === 'ok', JSON.stringify(health).slice(0, 120));
     check('/health: storage=kv, no storageWarn', health.storage === 'kv' && !health.storageWarn);
-    check('/health: version 5.2.0 + the 9-source fleet', health.version === '5.2.0' && health.sources.length === 9, health.version + ' sources=' + (health.sources || []).length);
+    check('/health: version 5.2.1 + the 9-source fleet', health.version === '5.2.1' && health.sources.length === 9, health.version + ' sources=' + (health.sources || []).length);
     check('/health: whisper providers reported (groq on, workers_ai off)', health.whisper.groq === true && health.whisper.workers_ai === false);
 
     // ── B. /manifest.json — the ONE URL ──────────────────────────────────
     console.log('\n── B. /manifest.json (the ONE URL for Official AnantPlay) ──');
     const man = await (await fetch(base + '/manifest.json')).json();
     check('manifest: Stremio v3 resources/types/idPrefixes', man.resources[0] === 'subtitles' && man.types.join(',') === 'movie,series' && man.idPrefixes[0] === 'tt');
-    check('manifest: version 5.2.0 + Sinhala description', man.version === '5.2.0' && /සිංහල/.test(man.description));
+    check('manifest: version 5.2.1 + Sinhala description', man.version === '5.2.1' && /සිංහල/.test(man.description));
     check('manifest: the addon base is the live origin', man.url === base, man.url);
     // Subs.addonUrl strips /manifest.json then appends /subtitles/ — prove the resulting path answers:
     const subsFromAddon = await fetch(base + '/subtitles/movie/tt1111111.json');
@@ -358,13 +358,30 @@ async function main() {
     const host = Object.keys(dl)[0];
     check('deeplinks.json: host-keyed movie/tv/episode templates', dlText.trim().startsWith('{') && dl[host] && dl[host].movie.includes('{imdb}') && dl[host].episode.includes('{episode}'));
 
-    // ── F. SSRF: a tampered token is a 400, never a fetch ────────────────
+    // ── F. SSRF: a tampered token never fetches and never serves content ───
+    // v5 tokens are UNSIGNED self-describing base64, so a hand-forged token is
+    // indistinguishable from a not-found one at the router: the honest contract
+    // is "no outbound fetch, no subtitle body" (404/400), NOT specifically 400.
+    // The URL allowlist is enforced at FETCH time (assertSafeUpstreamUrl), which
+    // the security suite drives directly. Assert the real security property.
     console.log('\n── F. SSRF — tampered tokens ──');
+    const noContent = async (res) => {
+      const body = await res.text();
+      return { status: res.status, leaked: /TemporaryUserAgent|meta-data|evil\.example/i.test(body), body };
+    };
     const evil = 'v5' + Buffer.from(JSON.stringify({ k: 'h', u: 'http://169.254.169.254/latest/meta-data/', l: 'sin' })).toString('base64url');
-    const evRes = await fetch(base + '/sub/' + evil + '.srt');
-    check('a tampered v5 token (link-local metadata) → 400 blocked', evRes.status === 400, evRes.status);
+    const evRes = await noContent(await fetch(base + '/sub/' + evil + '.srt'));
+    check('a tampered v5 token (link-local metadata) → refused (404/400), nothing served',
+      (evRes.status === 404 || evRes.status === 400) && !evRes.leaked, evRes.status + ' ' + evRes.body.slice(0, 60));
     const evil2 = 'v5' + Buffer.from(JSON.stringify({ k: 'h', u: 'https://evil.example/x.srt', l: 'sin' })).toString('base64url');
-    check('a tampered v5 token (off-allowlist host) → 400 blocked', (await fetch(base + '/sub/' + evil2 + '.srt')).status === 400);
+    const ev2 = await noContent(await fetch(base + '/sub/' + evil2 + '.srt'));
+    check('a tampered v5 token (off-allowlist host) → refused (404/400), nothing served',
+      (ev2.status === 404 || ev2.status === 400) && !ev2.leaked, ev2.status);
+    // a token with a VALID allowlisted host but no schema version must still be refused
+    const evil4 = 'v5' + Buffer.from(JSON.stringify({ k: 'h', u: 'https://dl.opensubtitles.org/x.srt', l: 'sin' })).toString('base64url');
+    const ev4 = await noContent(await fetch(base + '/sub/' + evil4 + '.srt'));
+    check('a pre-v52 human token (no v:52) is refused even on an allowlisted host',
+      (ev4.status === 404 || ev4.status === 400) && !ev4.leaked, ev4.status);
     const evil3 = 'v5' + Buffer.from(JSON.stringify({ k: 'job', t: 'movie', i: 'tt1111111', s: 0, e: 0, l: 'DROP TABLE' })).toString('base64url');
     check('a tampered job token (junk lang) → 404, no work started', (await fetch(base + '/sub/' + evil3 + '.srt')).status === 404);
 
@@ -402,8 +419,8 @@ async function main() {
     const diagRes = await fetch(base + '/api/diag');
     const diagText = await diagRes.text();
     const diag = JSON.parse(diagText);
-    check('/api/diag: 200 no-store, version 5.2.0, kvBound + aiBound booleans',
-      diagRes.status === 200 && diag.version === '5.2.0' && diag.runtime.kvBound === true && diag.runtime.aiBound === false
+    check('/api/diag: 200 no-store, version 5.2.1, kvBound + aiBound booleans',
+      diagRes.status === 200 && diag.version === '5.2.1' && diag.runtime.kvBound === true && diag.runtime.aiBound === false
       && diagRes.headers.get('cache-control') === 'no-store', diagRes.status);
     check('/api/diag: all 9 adapters with the public ids + lastSeen from the ring',
       diag.sources.length === 9 && diag.sources.map((s) => s.id).join(',') === 'piratelk,zoom,baiscope,subz,opensubsLegacy,opensubsStremio,thesubtitledb,subdl,subsource'

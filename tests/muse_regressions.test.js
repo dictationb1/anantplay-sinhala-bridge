@@ -237,6 +237,40 @@ test('D: validateTranslations — zero line-loss, per-cue EN-leak, tail check', 
   check('D: an untranslated TAIL cue fails', !validateTranslations(enCues, tailBad, 'si').ok);
 });
 
+test('D: SFX / CC / music pass-through cues are NEVER counted as English leaks', () => {
+  // Regression: a real Sinhala translation that correctly passed `[GUNS COCKING]`
+  // / `♪ music ♪` through was rejected as "5 cue(s) look untranslated/English-
+  // leaking", and the owner saw "subtitles failed" for a PERFECT translation.
+  const mk = (ts, lines) => ({ ts, lines });
+  const enCues = [
+    mk('00:00:01,000 --> 00:00:02,000', ['[GUNS COCKING]']),
+    mk('00:00:03,000 --> 00:00:04,000', ['♪ tense music ♪']),
+    mk('00:00:05,000 --> 00:00:06,000', ['(SIGHS HEAVILY)']),
+    mk('00:00:07,000 --> 00:00:08,000', ['[DOOR SLAMS SHUT]']),
+    mk('00:00:09,000 --> 00:00:10,000', ['Hello there my friend']),
+  ];
+  const good = [
+    mk('00:00:01,000 --> 00:00:02,000', ['[GUNS COCKING]']),
+    mk('00:00:03,000 --> 00:00:04,000', ['♪ tense music ♪']),
+    mk('00:00:05,000 --> 00:00:06,000', ['(SIGHS HEAVILY)']),
+    mk('00:00:07,000 --> 00:00:08,000', ['[DOOR SLAMS SHUT]']),
+    mk('00:00:09,000 --> 00:00:10,000', ['ආයුබෝවන් මිතුරා']),
+  ];
+  const v = validateTranslations(enCues, good, 'si');
+  check('D: SFX/music pass-through cues validate (no false "English leak")', v.ok, JSON.stringify(v.reasons));
+
+  // The exemption must be NARROW: real dialogue left in English still fails.
+  const realLeak = good.slice();
+  realLeak[4] = mk('00:00:09,000 --> 00:00:10,000', ['Hello there my friend']);
+  const v2 = validateTranslations(enCues, realLeak, 'si');
+  check('D: an actual untranslated dialogue cue still fails', !v2.ok && v2.reasons.some((r) => /untranslated|leak/i.test(r)), JSON.stringify(v2.reasons));
+
+  // A bracketed span that contains a SENTENCE is dialogue, not an SFX tag.
+  const bracketedSpeech = enCues.map((c) => mk(c.ts, ['ආයුබෝවන්']));
+  bracketedSpeech[0] = mk('00:00:01,000 --> 00:00:02,000', ['[He said the door was locked. And it was]']);
+  check('D: a bracketed SENTENCE still counts as leaked English', !validateTranslations(enCues, bracketedSpeech, 'si').ok);
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 // E — timing consensus / alignment honesty
 // ─────────────────────────────────────────────────────────────────────────────

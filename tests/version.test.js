@@ -254,6 +254,59 @@ test('/api/transcribe is cost-guarded (the contract paths are not)', async () =>
   check('health is never rate-limited', health.status !== 429, health.status);
 });
 
+// ── §7 release-version truth (Blocker I) ───────────────────────────────────
+// The release version must be ONE value everywhere it is observable. Earlier
+// releases drifted (package-lock.json stayed at 5.1.0 while everything else
+// said 5.2.1; the local server answered "5.2.0" while the Worker answered
+// "5.2.1"). These assertions read the real files, so a partial bump fails here.
+import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import { dirname, join } from 'node:path';
+
+const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
+const readRepo = (rel) => readFileSync(join(ROOT, rel), 'utf8');
+
+test('release version is identical in package.json, package-lock.json and PIPELINE_VERSION', () => {
+  const pkg = JSON.parse(readRepo('package.json'));
+  const lock = JSON.parse(readRepo('package-lock.json'));
+  check('package.json version is 5.2.1', pkg.version === '5.2.1', pkg.version);
+  check('package-lock.json version matches package.json', lock.version === pkg.version, lock.version + ' vs ' + pkg.version);
+  check('package-lock.json root packages[""].version matches', lock.packages && lock.packages[''] && lock.packages[''].version === pkg.version,
+    lock.packages && lock.packages[''] && lock.packages[''].version);
+  check('PIPELINE_VERSION matches package.json', PIPELINE_VERSION === pkg.version, PIPELINE_VERSION + ' vs ' + pkg.version);
+});
+
+test('the local server reports the SAME version as the Worker (no stale literal)', () => {
+  const py = readRepo('local-server/server.py');
+  // every version-bearing JSON body must use the constant, never a literal
+  const literals = [...py.matchAll(/"version"\s*:\s*"(\d+\.\d+\.\d+)"/g)].map((m) => m[1]);
+  check('local-server/server.py has zero hardcoded "version" literals', literals.length === 0, literals.join(','));
+  check('local-server/server.py defines PIPELINE_VERSION', /^PIPELINE_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/m.test(py));
+  const constVal = (py.match(/^PIPELINE_VERSION\s*=\s*"(\d+\.\d+\.\d+)"/m) || [])[1];
+  check('local-server PIPELINE_VERSION equals the Worker PIPELINE_VERSION', constVal === PIPELINE_VERSION, constVal + ' vs ' + PIPELINE_VERSION);
+  check('manifest() uses PIPELINE_VERSION, not a literal', /"version":\s*PIPELINE_VERSION/.test(py));
+});
+
+test('the README headline and CHANGELOG carry the shipped version', () => {
+  const readme = readRepo('README.md');
+  const changelog = readRepo('CHANGELOG.md');
+  const firstLine = readme.split('\n')[0];
+  check('README.md title carries v' + PIPELINE_VERSION, firstLine.includes('v' + PIPELINE_VERSION), firstLine.slice(0, 100));
+  check('CHANGELOG.md has a "## v' + PIPELINE_VERSION + '" heading', changelog.includes('## v' + PIPELINE_VERSION));
+  // docs/RELEASE_REPORT_*.md are historical artifacts and must NOT be rewritten,
+  // but the CURRENT release report has to exist for the shipped version.
+  check('docs/RELEASE_REPORT_v5.2.md exists', readRepo('docs/RELEASE_REPORT_v5.2.md').length > 0);
+});
+
+test('no generated artifacts are tracked (Blocker I)', () => {
+  // The "FIXED_REPO_UPLOAD" archive shipped a local-server/__pycache__/*.pyc;
+  // this asserts the tree itself never carries one.
+  const gitignore = readRepo('.gitignore');
+  check('.gitignore ignores __pycache__', /__pycache__/.test(gitignore));
+  check('.gitignore ignores *.pyc', /\.pyc/.test(gitignore));
+  check('.gitignore ignores the local-server subs store', /local-server\/subs|subs\//.test(gitignore));
+});
+
 // runner
 for (const [name, fn] of queue) {
   try { await fn(); }

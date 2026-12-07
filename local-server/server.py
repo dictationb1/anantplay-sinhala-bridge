@@ -62,6 +62,12 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent          # repo root
 PUBLIC = ROOT / "bridge-ui" / "public"
 STORE = ROOT / "local-server" / "subs"
+
+# Single source of truth for the version this local server reports. It MUST
+# equal worker/src/pipeline.js PIPELINE_VERSION and package.json "version" —
+# tests/version.test.js enforces all three agree, so a partial bump fails a
+# gate instead of shipping a server that reports a stale version.
+PIPELINE_VERSION = "5.2.1"
 TTL = 24 * 3600
 UA_OS = "TemporaryUserAgent"                            # OpenSubtitles legacy REST UA (SubOs.java:26)
 UA_GENERIC = "Mozilla/5.0 (X11; Linux x86_64) AnantPlaySiBridge/2.1 (local)"
@@ -383,7 +389,7 @@ def manifest(origin: str) -> dict:
         "id": "anantplay.si.subs.bridge",
         "name": "AnantPlay Sinhala/Tamil Subtitle Bridge (local)",
         "description": "සිංහල + தமிழ் උපසිරැසි — local zero-cloud mirror: human Sinhala/Tamil/English subtitles (OpenSubtitles, SubDL, PirateLK) over your LAN.",
-        "version": "5.2.0",
+        "version": PIPELINE_VERSION,
         "resources": ["subtitles"],
         "types": ["movie", "series"],
         "idPrefixes": ["tt"],
@@ -832,7 +838,7 @@ class Handler(BaseHTTPRequestHandler):
                     "lang": os_code,
                     "subtitleFileName": str(r.get("release") or "subtitle")[:120] + ".srt",
                 })
-        self._json({"ok": True, "version": "5.2.0", "subtitles": entries,
+        self._json({"ok": True, "version": PIPELINE_VERSION, "subtitles": entries,
                     "cacheMaxAge": 300, "staleRevalidate": 3600,
                     "note": "local zero-cloud server: human subtitles only — deploy the Worker for auto-translation"})
 
@@ -913,7 +919,7 @@ class Handler(BaseHTTPRequestHandler):
             providers[pid] = {"configured": False, "label": label, "kind": kind,
                               "breaker": {"state": "ok", "cooldownSec": 0}}
         body = {
-            "ok": True, "version": "5.2.0",
+            "ok": True, "version": PIPELINE_VERSION,
             "generatedAt": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "mode": "local",
             "runtime": {"kvBound": False, "aiBound": False, "storage": "local-disk",
@@ -940,7 +946,7 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_status(self):
         groq = bool((self.headers.get("X-Groq-Key") or os.environ.get("GROQ_API_KEY") or "").strip())
         self._json({
-            "ok": True, "version": "5.2.0", "mode": "local",
+            "ok": True, "version": PIPELINE_VERSION, "mode": "local",
             "storage": "local-disk",
             "secrets": {"azure": False, "google_v3": False, "gemini": False,
                         "subdl": bool(os.environ.get("SUBDL_API_KEY")),
@@ -1003,7 +1009,7 @@ class Handler(BaseHTTPRequestHandler):
 
         # v5: liveness + status + the 1-tap diagnostic log (Worker parity)
         if p == "/health":
-            self._json({"ok": True, "status": "ok", "version": "5.2.0", "mode": "local",
+            self._json({"ok": True, "status": "ok", "version": PIPELINE_VERSION, "mode": "local",
                         "storage": "local-disk",
                         "sources": [{"id": f["adapter"], "label": f["label"], "tier": f["tier"], "key": f["keyNeeded"]}
                                     for f in SOURCE_FLEET],
