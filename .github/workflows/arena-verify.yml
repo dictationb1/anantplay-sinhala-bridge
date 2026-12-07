@@ -421,8 +421,10 @@ jobs:
             build-patched.log
             patch-apply.log
             apk-manifest.txt
+            patched-apk.sha256
             patched-proof.log
             apk/*.apk
+            apk/*.sha256
           if-no-files-found: warn
           retention-days: 14
 
