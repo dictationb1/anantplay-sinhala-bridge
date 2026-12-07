@@ -23,7 +23,8 @@ for (const f of files) {
   } else {
     failTotal += 1;
     console.log(`${f}: NO-SUMMARY (exit ${r.status}) ❌`);
-    console.log(out.split('\n').slice(-8).join('\n'));
+    // A crash before the summary line is the interesting case: show the stack.
+    console.log(out.split('\n').slice(-25).join('\n'));
   }
 }
 

@@ -76,7 +76,7 @@ jobs:
           if [ "$rc" -ne 0 ]; then
             # make the failing assertions readable through the API (the raw log
             # blob host is not always reachable from a restricted client)
-            detail=$(grep -aE 'FAIL|CUTE|NO-SUMMARY' node-suite.log | head -8 | tr '\n' '|' | cut -c1-900)
+            detail=$(grep -aE 'FAIL|CUTE|NO-SUMMARY|Error|throw|at file' node-suite.log | head -12 | tr '\n' '|' | cut -c1-1400)
             echo "::error title=node-suite::${detail:-no detail captured (see the uploaded artifact)}";
             exit "$rc"
           fi
