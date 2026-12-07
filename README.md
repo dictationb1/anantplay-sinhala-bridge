@@ -1,4 +1,11 @@
-# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.2.0 (ONE URL · update-proof · official-AnantPlay native)
+# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.2.1 (ONE URL · update-proof · official-AnantPlay native)
+
+> **v5.2.1** is the Muse blocking-review fix release: enforced token schema v52,
+> generation-hashed URLs, overwrite-by-default corrections, strict provider
+> protocol, year-required identity, keyless Subsource, fail-closed guards and a
+> scrubbed troubleshoot log. See [`CHANGELOG.md`](CHANGELOG.md) (semantics),
+> [`VERSIONING.md`](VERSIONING.md) (the numbers) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+> App-side patch pack: `pr-patch/` 01–06, verified stacked on AnantPlay/android `59db90f`.
 
 **One URL. Every device. Official AnantPlay unmodified.**
 
@@ -111,7 +118,12 @@ resumable batches, and the 18-language registry (`?lang=` API) — unchanged.
 **B. Deploy the worker** (free tier):
 
 ```sh
-npm ci && npx wrangler login
+npm ci
+# Headless / CI: token auth — NEVER `wrangler login` (it opens a browser and
+# cannot complete unattended). Export the credentials instead:
+#   export CLOUDFLARE_API_TOKEN=…   (Account | Workers | Edit + Workers KV | Edit)
+#   export CLOUDFLARE_ACCOUNT_ID=…
+# Interactive desktops may instead run `npx wrangler login` once.
 npx wrangler kv namespace create SUBS_KV     # prints id = "…" → paste into wrangler.toml
 # ONE legitimate key per provider (unconfigured providers are skipped automatically):
 npx wrangler secret put AZURE_TRANSLATOR_KEY  # Azure AI Translator F0 — 2,000,000 chars/MONTH free (the workhorse)
@@ -180,7 +192,7 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 | `lab/verify_worker_v5_e2e.mjs` | **v5 live lab**: manifest + listing + 202→200 ZWJ + v2.27.1 validators + SSRF + whisper + `/api/diag` (51 assertions) |
 | `lab/verify_worker_v4_e2e.mjs` · `verify_worker_v41_e2e.mjs` · `verify_worker_e2e.mjs` | the v4 / v4.1 / v3 live labs (27 / 35 / 30 assertions) |
 | `pr-patch/` | **six** `git apply --check`-verified patches against AnantPlay current HEAD (**v2.28.0**) — year-aware IMDb lookup, year-scoped remembered picks, subtitle-cache TTL, episode-parsing boundaries + the two existing ones. See `docs/ANANTPLAY_UPSTREAM_ISSUES.md` |
-| `tests/` | worker 60 · pipeline 61 · providers 38 · security 57 · v41 16 · v50 26 · v51 31 · diag 19 · ui 20 · fixtures 18 + **v5.2: identity 39 · episode 26 · integrity 25 · timing 28 · version 41** = **505 checks** + 32 python (local server) + 5 python (CI workflow) |
+| `tests/` | 16 files · **595 checks** (v5.2.1: includes `muse_regressions.test.js` — 79 assertions of the fixed Muse-blocking behavior) + 32 python (local server) + 5 python (CI workflow) |
 | `docs/` | `TROUBLESHOOTING.md` (**v5.2**), `ANANTPLAY_UPSTREAM_ISSUES.md` (**v5.2**), `RELEASE_REPORT_v5.1.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
 
 ## Security model (hardened baseline, re-verified)
