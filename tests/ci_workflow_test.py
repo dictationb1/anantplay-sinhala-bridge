@@ -165,3 +165,18 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         self.assertIn("__pycache__", text)
         self.assertIn(".pyc$", text)
         self.assertIn("generated-artifact", text)
+
+    def test_17_emulator_script_is_posix_sh(self):
+        """reactivecircus/android-emulator-runner runs `script:` with /usr/bin/sh.
+        A bashism there fails as a bare exit code 2 with no output (which is
+        exactly how the first emulator run died)."""
+        import yaml
+        doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
+        step = next(s for s in doc["jobs"]["android-emulator"]["steps"]
+                    if "Boot emulator" in s.get("name", ""))
+        script = step["with"]["script"]
+        for bashism in ("PIPESTATUS", "[[ ", "]]", "set -o pipefail", "${BASH_SOURCE"):
+            self.assertNotIn(bashism, script, bashism)
+        # the scenario step must produce a log the upload step can collect
+        self.assertIn("emulator-scenarios.log", script)
+        self.assertIn("emulator-scenarios.log", ARENA.read_text(encoding="utf-8"))

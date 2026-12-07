@@ -429,10 +429,10 @@ jobs:
             echo "== installed packages"
             adb shell pm list packages | grep weblock || { echo "::error title=install::me.champdev.weblock is not installed"; exit 1; }
             echo "== running the scenarios"
-            set +e
-            BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs 2>&1 | tee "$GITHUB_WORKSPACE/emulator-scenarios.log"
-            rc=${PIPESTATUS[0]}
-            set -e
+            # POSIX sh only: no PIPESTATUS (bash-only). Write the log, then test separately.
+            BRIDGE_URL=http://10.0.2.2:8765 node tests/emulator/arena_emulator_scenarios.mjs > "$GITHUB_WORKSPACE/emulator-scenarios.log" 2>&1
+            rc=$?
+            cat "$GITHUB_WORKSPACE/emulator-scenarios.log"
             echo "scenario exit=$rc"
             if [ "$rc" -ne 0 ]; then
               detail=$(grep -aE 'FAIL|CRASHED|Error|✗' "$GITHUB_WORKSPACE/emulator-scenarios.log" | head -10 | tr '\n' '|' | cut -c1-1400)
