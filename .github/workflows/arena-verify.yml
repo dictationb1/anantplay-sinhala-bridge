@@ -913,8 +913,9 @@ jobs:
           echo "menu-ui: $(echo "$d2" | grep -o 'text="[^"]*"' | head -12 | tr '\n' ' ')" >> "$LOG"
           # the app's settings live behind its own menu; use the reported
           # clickable bounds of a settings-labelled node when there is one
-          bounds=$(echo "$d2" | tr '>' '\n' | grep -iE 'text="[^"]*(settings|setup)[^"]*"' | grep -o 'bounds="\[[0-9]*,[0-9]*\]\[[0-9]*,[0-9]*\]"' | head -1)
-          if [ -z "$bounds" ]; then bounds=$(echo "$d2" | tr '>' '\n' | grep -iE 'text="[^"]*(settings|setup)[^"]*"' | grep -o 'bounds="[^"]*"' | head -1); fi
+          # the gear is an ICON: its label travels in content-desc, not text (that
+          # is why a text-only match said "not reached" on an app that has it).
+          bounds=$(echo "$d2" | tr '>' '\n' | grep -iE '(text|content-desc)="[^"]*(settings|setup|设置|அமைப்பு)[^"]*"' | grep -o 'bounds="[^"]*"' | head -1)
           if [ -n "$bounds" ]; then
             coords=$(echo "$bounds" | grep -oE '[0-9]+' | tr '\n' ' ')
             set -- $coords
@@ -934,7 +935,7 @@ jobs:
           # (the settings FACE is then covered by the landscape/WebView step and
           # the prefs assertions, which read the values the app actually keeps).
           if [ "$settings_ok" != "yes" ]; then
-            echo "::warning title=owner-ui::the settings face was not reached by a 'settings/setup' label — recorded as NOT PROVEN here's, the prefs assertions below still run"
+            echo "::warning title=owner-ui::the settings face was not reached by a 'settings/setup' label — recorded as NOT PROVEN in this harness; the prefs assertions below still run"
           fi
           timeout 45 adb exec-out screencap -p > owner-settings.png 2>>"$LOG" || true
 
