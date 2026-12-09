@@ -252,7 +252,15 @@ async function waitJobDone(base, jobIdPath, timeoutMs) {
     }
     if (pj.status === 'done') return pj;
     if (pj.status === 'error') return pj;
-    if (Date.now() - t0 > (timeoutMs || 60000)) return { status: 'timeout' };
+    // CI-hardening: a shared runner can be slow enough that a 60 s poll window
+    // ends before a job finishes (the local repro never does; it was a flake
+    // signature on a cold runner). 120 s doubles the margin and the DIAGNOSTIC
+    // below records what the job was doing when the window closed, so a real
+    // hang is still visible instead of a bare "timeout".
+    if (Date.now() - t0 > (timeoutMs || 120000)) {
+      console.log('    [waitJobDone timeout after ' + Math.round((Date.now() - t0) / 1000) + 's; last seen: ' + JSON.stringify(pj).slice(0, 300) + ']');
+      return { status: 'timeout', last: pj };
+    }
   }
 }
 

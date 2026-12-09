@@ -149,14 +149,35 @@ jobs:
           WRANGLER_SEND_METRICS: 'false'
         run: node lab/verify_worker_v4_e2e.mjs
 
+      # Each lab's result is re-emitted as a check-run annotation: raw step logs
+      # live on a blob host the repository's automation cannot reach, so a bare
+      # "failed" would not say WHICH assertion failed.
       - name: v4.1 multi-language + translate-pa + two-stage lab (35 assertions)
         env:
           CI: 'true'
           WRANGLER_SEND_METRICS: 'false'
-        run: node lab/verify_worker_v41_e2e.mjs
+        run: |
+          set +e
+          node lab/verify_worker_v41_e2e.mjs 2>&1 | tee lab-v41.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=lab-v41::$(grep -aE '✗|FAIL|timeout|CRASHED' lab-v41.log | head -8 | tr '\n' '|' | cut -c1-1400)"
+            exit "$rc"
+          fi
+          echo "::notice title=lab-v41-green::$(grep -aE 'Lab result' lab-v41.log | tail -1)"
 
       - name: v5 one-URL lab (manifest + listing + 202→200 ZWJ + validators + SSRF + whisper + /api/diag, 51 assertions)
         env:
           CI: 'true'
           WRANGLER_SEND_METRICS: 'false'
-        run: node lab/verify_worker_v5_e2e.mjs
+        run: |
+          set +e
+          node lab/verify_worker_v5_e2e.mjs 2>&1 | tee lab-v5.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=lab-v5::$(grep -aE '✗|FAIL|CRASHED' lab-v5.log | head -8 | tr '\n' '|' | cut -c1-1400)"
+            exit "$rc"
+          fi
+          echo "::notice title=lab-v5-green::$(grep -aE 'Lab result' lab-v5.log | tail -1)"
