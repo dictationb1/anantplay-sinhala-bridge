@@ -807,20 +807,12 @@ jobs:
             echo "::error title=launcher-missing::no HOME activity is resolvable even after installing extras;google;android_launcher — the app cannot be launched by name on this image"
             exit 1
           fi
-          # the app must be STARTABLE BY NAME too (that is what the scenario uses).
-          # NB: .Home advertises MAIN+LAUNCHER (and MAIN+LEANBACK_LAUNCHER); the
-          # TEST_EXPORT build adds MAIN+HOME. Resolving with -c HOME alone can
-          # never match .Home in the normal build, so BOTH are resolved and at
-          # least one must name the activity.
-          adb shell pm list packages > pkg-list.txt
-          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.LAUNCHER me.champdev.weblock > app-resolve.txt 2>&1 || true
-          adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME me.champdev.weblock >> app-resolve.txt 2>&1 || true
-          cat app-resolve.txt
-          if ! grep -q 'me.champdev.weblock/.Home' app-resolve.txt; then
-            echo "::error title=app-not-resolvable::.Home is not resolvable by MAIN/LAUNCHER or MAIN/HOME: $(tr '\n' '|' < app-resolve.txt | cut -c1-500)"
-            exit 1
-          fi
-          echo "::notice title=launcher-green::HOME=${has_home} appResolve=$(tr -d '\r' < app-resolve.txt | grep weblock | head -2 | tr '\n' ' ' | cut -c1-200)"
+          # The emulator must have SOME HOME activity (the app itself is not
+          # installed yet at this point — that is what the install step does,
+          # and 'No activity found' for an absent package is the correct answer,
+          # so the app's own resolvability is checked AFTER the install).
+          adb shell pm list packages > pkg-list.txt | true
+          echo "::notice title=launcher-green::HOME=${has_home}"
 
       - name: Install the patched APK and run the bridge scenarios
         shell: bash
@@ -853,6 +845,17 @@ jobs:
           if ! adb install -r "$APK" >> "$LOG" 2>&1; then guard "adb install failed"; exit 1; fi
           if ! adb shell pm list packages 2>/dev/null | grep -q weblock; then guard "me.champdev.weblock is not installed"; exit 1; fi
           adb shell dumpsys package me.champdev.weblock 2>/dev/null | grep -m1 version >> "$LOG" || true
+          # STARTABLE BY NAME (what every scenario below uses): .Home advertises
+          # MAIN+LAUNCHER and, in a TEST_EXPORT build, MAIN+HOME as well.
+          for cat in LAUNCHER HOME; do
+            adb shell cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.$cat me.champdev.weblock 2>&1 | tr -d '\r' >> app-resolve.txt
+          done
+          cat app-resolve.txt
+          if ! grep -q 'me.champdev.weblock/.Home' app-resolve.txt; then
+            echo "::error title=app-not-resolvable::.Home is not resolvable by MAIN/LAUNCHER or MAIN/HOME after install: $(tr '\n' '|' < app-resolve.txt | cut -c1-600)"
+            exit 1
+          fi
+          echo "::notice title=app-resolvable-green::$(grep -m1 weblock app-resolve.txt)"
           set +e
           PATCHED_APK_SHA256="$WANT" INSTALLED_APK_SHA256="$GOT" BRIDGE_URL=http://10.0.2.2:8765 \
             node tests/emulator/arena_emulator_scenarios.mjs >> "$LOG" 2>&1
