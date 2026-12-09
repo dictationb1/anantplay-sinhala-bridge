@@ -1,8 +1,8 @@
 {
   "name": "anantplay-si-subs-bridge",
-  "version": "5.2.1",
+  "version": "5.3.0",
   "private": true,
-  "description": "ONE-URL Sinhala/Tamil/English subtitle engine v5.2 for Official AnantPlay (v2.27.1+): Stremio-addon contract + Sri Lankan human-source fleet (piratelk/zoom/baiscope/subz) + TheSubtitleDB Whisper-ai + multi-language pivot translation (EN\u2192HI\u2192TA/SI\u2192ES\u2192FR\u2192KO\u2192JA) + <25s HTTP-202 lazy delivery + Whisper audio-to-SRT studio (Cloudflare Worker + LAN local server)",
+  "description": "ONE-URL Sinhala/Tamil/English subtitle engine v5.2 for Official AnantPlay (v2.27.1+): Stremio-addon contract + Sri Lankan human-source fleet (piratelk/zoom/baiscope/subz) + TheSubtitleDB Whisper-ai + multi-language pivot translation (EN→HI→TA/SI→ES→FR→KO→JA) + <25s HTTP-202 lazy delivery + Whisper audio-to-SRT studio (Cloudflare Worker + LAN local server)",
   "main": "worker/src/index.js",
   "type": "module",
   "engines": {
@@ -25,12 +25,14 @@
     "lab:v5": "node lab/verify_worker_v5_e2e.mjs",
     "lab:all": "node lab/verify_worker_e2e.mjs && node lab/verify_worker_v4_e2e.mjs && node lab/verify_worker_v41_e2e.mjs && node lab/verify_worker_v5_e2e.mjs",
     "remote": "node lab/verify_remote.mjs",
-    "syntax": "node --check worker/src/lib.js && node --check worker/src/languages.js && node --check worker/src/cinema.js && node --check worker/src/ring.js && node --check worker/src/identity.js && node --check worker/src/timing.js && node --check worker/src/guards.js && node --check worker/src/trouble.js && node --check worker/src/sources.js && node --check worker/src/transcribe.js && node --check worker/src/diag.js && node --check worker/src/pipeline.js && node --check worker/src/providers.js && node --check worker/src/index.js && node --check bridge-ui/public/app.js && node --check lab/verify_worker_e2e.mjs && node --check lab/verify_worker_v4_e2e.mjs && node --check lab/verify_worker_v41_e2e.mjs && node --check lab/verify_worker_v5_e2e.mjs && node --check tests/run-all.js && python3 -m py_compile local-server/server.py && node --check tests/browser/arena_browser_pass.mjs && node --check tests/browser/http_contract.mjs && node --check tests/browser/launch.mjs && node --check tests/emulator/arena_emulator_scenarios.mjs",
+    "syntax": "node --check worker/src/lib.js && node --check worker/src/languages.js && node --check worker/src/cinema.js && node --check worker/src/ring.js && node --check worker/src/identity.js && node --check worker/src/timing.js && node --check worker/src/guards.js && node --check worker/src/trouble.js && node --check worker/src/validate.js && node --check worker/src/sources.js && node --check worker/src/transcribe.js && node --check worker/src/diag.js && node --check worker/src/pipeline.js && node --check worker/src/providers.js && node --check worker/src/index.js && node --check bridge-ui/public/app.js && node --check lab/verify_worker_e2e.mjs && node --check lab/verify_worker_v4_e2e.mjs && node --check lab/verify_worker_v41_e2e.mjs && node --check lab/verify_worker_v5_e2e.mjs && node --check lab/verify_owner_report_v53.mjs && node --check tests/run-all.js && python3 -m py_compile local-server/server.py && node --check tests/browser/arena_browser_pass.mjs && node --check tests/browser/http_contract.mjs && node --check tests/browser/launch.mjs && node --check tests/emulator/arena_emulator_scenarios.mjs",
     "deploy:dry": "wrangler deploy --dry-run",
     "scan:secrets": "! grep -rInE 'AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}' --exclude-dir=node_modules --exclude-dir=.git --exclude-dir=.wrangler .",
     "test:v51": "node tests/v51.test.js",
     "lab:live": "node lab/verify_live_real_upstreams.mjs",
-    "test:v52": "node tests/identity.test.js && node tests/episode.test.js && node tests/integrity.test.js && node tests/timing.test.js && node tests/version.test.js"
+    "test:v52": "node tests/identity.test.js && node tests/episode.test.js && node tests/integrity.test.js && node tests/timing.test.js && node tests/version.test.js",
+    "test:v53": "node tests/v53.test.js",
+    "lab:owner": "node lab/verify_owner_report_v53.mjs"
   },
   "devDependencies": {
     "wrangler": "4.166.0"

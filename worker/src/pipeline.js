@@ -57,7 +57,7 @@ import {
   applyTimingCorrection, consensusBaseChoice, tsMsOf,
 } from './timing.js';
 
-const PIPELINE_VERSION = '5.2.1';
+const PIPELINE_VERSION = '5.3.0';
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 const MIN_CUES = 8;                 // below this the file is not a real subtitle track
 const MAX_CUES = 6000;              // a 4-hour movie has ~4000 cues; refuse anything absurd
@@ -68,6 +68,15 @@ const STALLED_MS = 150000;          // translating + no progress update for 2.5 
 const RESTART_ERROR_AFTER_MS = 60000;
 const CONCURRENCY = 2;              // ≤2 batches in flight — RPM-safe on every free tier
 const LOCK_TTL_MS = 90000;          // single-flight heartbeat window
+/** v5.3 (Owner Fix 5): the honest translation deadline. A job that stays
+ *  'translating' longer than this is marked provider-failed (auto-retry after
+ *  60 s) instead of answering 202 forever — AnantPlay retries a 202 only at
+ *  +10 s/+25 s (~35 s budget) and then shows "subtitles failed", so a job
+ *  that cannot finish must fail HONESTLY so the player (v5.3 fallback patch)
+ *  can move to the next entry. Live-proven: the Dune Part Two job sat at
+ *  progress 0.667 (2/3 batches, provider 'pa') for 10+ minutes while every
+ *  poll answered 202. */
+const TRANSLATE_DEADLINE_MS = 10 * 60 * 1000;
 
 // ── v5.1: honest error codes + the poisoned-KV auto-heal ─────────────────────
 // The v5.0 lie: a blown 50-subrequest cap, a blocked redirect host or a 403
@@ -81,7 +90,7 @@ const LOCK_TTL_MS = 90000;          // single-flight heartbeat window
 //   · even a v5.1 `no-source` expires after 15 minutes (NEVER forever);
 //   · `download-failed` / `provider-failed` expire after 60 seconds;
 //   · ?fresh=1 on /sub/<token>.srt forces an immediate fresh retry.
-const SCHEMA_VER = 52;
+const SCHEMA_VER = 53;
 const NO_SOURCE_TTL_MS = 15 * 60 * 1000; // a proven no-source is only final for 15 min
 const FAIL_TTL_MS = 60 * 1000;           // download/provider failures: retry in 60 s
 const NO_SOURCE_TTL_S = 900;             // KV expirationTtl (seconds) for no-source jobs
@@ -96,12 +105,12 @@ const META_TTL_S = 30 * 24 * 3600;
  *  fixed subtitle gets a NEW URL. AnantPlay caches downloads per URL forever
  *  (SubFetch.java:42), so a version bump is the ONLY way a user playing a
  *  previously-wrong cached file gets the corrected artifact. */
-const TOKEN_SCHEMA = 'v52';
+const TOKEN_SCHEMA = 'v53';
 /** v5.2.1: the numeric token-schema enforcement value. Token decoders REJECT
- *  payloads whose `v` is missing or different — a pre-v5.2 token (whose stored
+ *  payloads whose `v` is missing or different — a pre-bump token (whose stored
  *  artifact may be a degraded/wrong file) is invalidated, never served, and
- *  the listing hands out fresh v52 URLs instead. */
-const TOKEN_SCHEMA_V = 52;
+ *  the listing hands out fresh v53 URLs instead. */
+const TOKEN_SCHEMA_V = 53;
 
 /**
  * v5.2.1 generation fingerprint for artifact tokens: deterministic job tokens
@@ -431,6 +440,49 @@ async function cinemetaFetch(env, path, timeoutMs) {
   return res.json().catch(() => null);
 }
 
+/** v5.3 (Owner Fix 4): the meta DETAIL fetch, redirect-aware + verdict-shaped.
+ * v3-cinemeta.strem.io 307s unknown/busy ids to cinemeta-live.strem.io (the
+ * same strem.io Cinemeta family — allowlisted for this hop only); a 307 that
+ * stays inside *.strem.io is followed so the REAL answer is read instead of
+ * null. Returns one of:
+ *   { status, json }   — the (possibly redirected) JSON answer
+ *   { status, json:null, unreachable: true } — network/5xx error (NOT unknown)
+ * so callers can tell "Cinemeta says the id does not exist" apart from
+ * "Cinemeta could not be reached" (an outage must never empty valid titles).
+ */
+async function cinemetaMetaFetch(env, path, timeoutMs) {
+  let url = cinemetaBase(env) + path;
+  for (let hop = 0; hop < 3; hop++) {
+    noteFetchBudget();
+    let res;
+    try {
+      res = await fetch(url, {
+        headers: { 'User-Agent': SUBDL_UA, 'Accept': 'application/json' },
+        redirect: 'manual',
+        signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(timeoutMs || 10000) : undefined,
+      });
+    } catch (e) {
+      return { status: 0, json: null, unreachable: true };
+    }
+    if (res.status >= 300 && res.status < 400) {
+      const loc = res.headers.get('location');
+      let next = null;
+      try { next = loc ? new URL(loc, url) : null; } catch (e) { next = null; }
+      // ONLY the strem.io Cinemeta family is followed (https, no credentials)
+      if (!next || next.protocol !== 'https:' || next.username || next.password
+        || !/(^|\.)strem\.io$/.test(next.hostname.toLowerCase())) {
+        return { status: res.status, json: null, unreachable: true };
+      }
+      url = next;
+      continue;
+    }
+    if (res.status === 404 || res.status === 410) return { status: res.status, json: null };
+    if (!res.ok) return { status: res.status, json: null, unreachable: true };
+    return { status: res.status, json: await res.json().catch(() => null) };
+  }
+  return { status: 0, json: null, unreachable: true };
+}
+
 /** Title (and optional season/episode) → metadata via Cinemeta search.
  *  v5.2: year-aware + ambiguity-surfacing (the v5.1 first-hit rule silently
  *  resolved "The Matrix" 1999 vs "The Matrix Resurrections" to whichever
@@ -464,20 +516,34 @@ async function cinemetaResolve(title, type, env, year) {
 }
 
 /** IMDb id → {imdb, name, year, runtime} via the Cinemeta meta detail endpoint.
- *  v5.2: `runtime` (minutes, 0 when unknown) feeds the timing-trust scoring. */
+ *  v5.2: `runtime` (minutes, 0 when unknown) feeds the timing-trust scoring.
+ *  v5.3 (Owner Fix 4): an id Cinemeta does NOT know returns an UNKNOWN MARKER
+ *  {imdb, name:'', unknown:true} — distinct from null (Cinemeta unreachable or
+ *  an answer that is not a meta document), so the listing can return an honest
+ *  empty answer for a nonexistent title without ever emptying real titles
+ *  during a Cinemeta outage. The unknown signatures (live-proven): HTTP
+ *  404/410, or a 200 whose meta object carries no name (tt9999990 /
+ *  tt88888888 / tt7777777 answer `meta` with `name: null`; tt0000001/
+ *  Carmencita answers a proper name). */
 async function cinemetaMeta(type, imdb, env) {
-  noteFetchBudget();
-  const j = await cinemetaFetch(env, '/meta/' + type + '/' + encodeURIComponent(imdb) + '.json');
+  const r = await cinemetaMetaFetch(env, '/meta/' + type + '/' + encodeURIComponent(imdb) + '.json');
+  if (r.unreachable) return null;                      // outage: degrade, never unknown
+  if (r.status === 404 || r.status === 410) return { imdb, name: '', year: '', runtime: 0, unknown: true };
+  const j = r.json;
   const m = j && j.meta ? j.meta : null;
   // v5.2.1: a missing meta is NOT a meta — the old stub {name: imdb} got
-  // cached for 30 days and poisoned the title for every later search.
+  // cached for 30 days and poisoned the title for every later search. An
+  // answer that is not a meta document at all (an empty JSON, a search-shaped
+  // answer) degrades to null — benign, never "unknown".
   if (!m) return null;
+  const name = String(m.name || '').trim();
+  if (!name || name === imdb) return { imdb, name: '', year: '', runtime: 0, unknown: true };
   const rtRaw = m.runtime || m.runtimeMinutes || (m.behaviorHints && m.behaviorHints.runtime) || '';
   let runtime = 0;
   { const mm = /(?:^|\D)(\d{1,3})\s*min/i.exec(String(rtRaw)); if (mm) runtime = Number(mm[1]); }
   if (!runtime) { const hh = /(\d)\s*h(?:ou?rs?)?\s*(?:(\d{1,2})\s*min)?/i.exec(String(rtRaw)); if (hh) runtime = Number(hh[1]) * 60 + Number(hh[2] || 0); }
   if (!runtime && typeof m.runtime === 'number') runtime = m.runtime;
-  return { imdb, name: String(m.name || imdb), year: String(m.releaseInfo || m.year || ''), runtime };
+  return { imdb, name, year: String(m.releaseInfo || m.year || ''), runtime };
 }
 
 /** v5.1: the 30-day KV-cached Cinemeta meta — the lazy /sub/v5 start has no
@@ -485,13 +551,18 @@ async function cinemetaMeta(type, imdb, env) {
  *  ZERO subrequests for this leg. Best-effort: Cinemeta failure returns null
  *  and the search simply runs without the Lankan legs.
  *  v5.2: carries the runtime (timing-trust scoring) and a pre-v5.2 cached
- *  entry (no runtime field) is refreshed, not served. */
+ *  entry (no runtime field) is refreshed, not served.
+ *  v5.3: an UNKNOWN marker {name:'', unknown:true, runtime:0} is cached too
+ *  (24 h) — the id does not exist and every later request must know without
+ *  burning another Cinemeta round-trip. A Cinemeta OUTAGE (null) is never
+ *  cached. */
 async function metaOf(env, type, imdb) {
   const key = 'meta:' + type + ':' + imdb;
   const cached = await kvGet(env, key).catch(() => null);
   if (cached) {
     try {
       const j = JSON.parse(cached);
+      if (j && j.unknown && j.name === '' && j.runtime !== undefined) return j;
       if (j && j.name && j.runtime !== undefined) return j;
     } catch (e) { /* refetch */ }
   }
@@ -499,6 +570,7 @@ async function metaOf(env, type, imdb) {
     const m = await cinemetaMeta(type, imdb, env);
     // v5.2.1: cache ONLY a real Cinemeta answer (never a failure stub) — a
     // Cinemeta outage must not poison the meta for 30 days.
+    if (m && m.unknown) { await kvPut(env, key, JSON.stringify(m), 24 * 3600).catch(() => {}); return m; }
     if (m && m.name && m.name !== imdb) { await kvPut(env, key, JSON.stringify(m), META_TTL_S).catch(() => {}); return m; }
     return m && m.name ? m : null;
   } catch (e) { /* best-effort */ }
@@ -1596,9 +1668,9 @@ async function translateDirectSub(env, ctx, srtText, opts) {
 }
 
 export {
-  PIPELINE_VERSION, SCHEMA_VER, errorJobIsStale, jobIsStale, TOKEN_SCHEMA, TOKEN_SCHEMA_V,
-  jobIdOf, JOB_ID_RE, deterministicToken, jobGenOf, getJob, putJob, kvGet, kvPut, kvDelete, metaOf,
-  acquireLock, releaseLock, heartbeatLock,
+  PIPELINE_VERSION, SCHEMA_VER, TOKEN_SCHEMA, TOKEN_SCHEMA_V, TRANSLATE_DEADLINE_MS, STALLED_MS, LOCK_TTL_MS,
+  errorJobIsStale, jobIsStale, jobIdOf, JOB_ID_RE, deterministicToken, jobGenOf, getJob, putJob, kvGet, kvPut, kvDelete, metaOf,
+  acquireLock, heartbeatLock, releaseLock,
   cinemetaResolve, cinemetaMeta, flattenLikeAnantPlay, parseTsMs, buildPairedCues,
   makeBatches, runPool, ensureSubtitleJob, resumeTranslationJob, getPaired, jobForToken,
   translateDirectSub, translateBatchRobust, runCinemaPolish, validateTranslations, cueOrderValid,

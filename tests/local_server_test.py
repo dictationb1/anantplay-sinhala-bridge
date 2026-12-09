@@ -28,6 +28,16 @@ PORT = 8766
 BASE = f"http://127.0.0.1:{PORT}"
 STORE = ROOT / "local-server" / "subs"
 
+# The version the local server reports, READ from the server's own single source
+# of truth (PIPELINE_VERSION) instead of a hard-coded literal: a literal here
+# silently outlived the v5.2.1→v5.3.0 bump and would fail a correct server.
+import re as _re
+
+SERVER_VERSION = _re.search(
+    r'^PIPELINE_VERSION\s*=\s*"([^"]+)"', SERVER.read_text(encoding="utf-8"), _re.M
+).group(1)
+assert _re.fullmatch(r"\d+\.\d+\.\d+", SERVER_VERSION), SERVER_VERSION
+
 SINHALA_SRT = (
     "1\n00:00:01,000 --> 00:00:03,500\nආයුබෝවන් ලොව! මෙය පරීක්ෂණයකි.\n\n"
     "2\n00:00:04,000 --> 00:00:06,000\nදෙවන පේළිය\n"
@@ -446,7 +456,9 @@ class TestDiagRoutes(unittest.TestCase):
         self.assertIn("no-store", headers.get("Cache-Control", ""))
         j = json.loads(data)
         self.assertTrue(j["ok"])
-        self.assertEqual(j["version"], "5.2.1")
+        # read from the server's single source of truth, never a hard-coded literal
+        # (a stale literal here is exactly how v5.2.1 assertions outlived the v5.3 bump)
+        self.assertEqual(j["version"], SERVER_VERSION)
         self.assertFalse(j["runtime"]["kvBound"])
         self.assertFalse(j["runtime"]["aiBound"])
         ids = [s["id"] for s in j["sources"]]
@@ -495,7 +507,7 @@ class TestDiagRoutes(unittest.TestCase):
         self.assertEqual(status, 200)
         h = json.loads(data)
         self.assertTrue(h["ok"])
-        self.assertEqual(h["version"], "5.2.1")
+        self.assertEqual(h["version"], SERVER_VERSION)
         self.assertEqual(len(h["sources"]), 9)
         status, _, data = get("/api/status")
         self.assertEqual(status, 200)

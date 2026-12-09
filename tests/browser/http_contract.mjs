@@ -32,7 +32,12 @@ async function main() {
     && Array.isArray(man.resources) && Array.isArray(man.types), JSON.stringify(man).slice(0, 160));
   check('manifest: idPrefixes tt', Array.isArray(man.idPrefixes) && man.idPrefixes.includes('tt'));
   check('manifest: subtitle resource served', JSON.stringify(man.resources).includes('subtitles'));
-  check('manifest: version is the release version', man.version === '5.2.1', man.version);
+  // The release version is READ from the worker's own /health answer and must be
+  // an exact 3-part semver at parity with the manifest (one version everywhere).
+  // Hard-coding the literal here is how v5.2.1 assertions silently outlived v5.3.
+  const healthEarly = await (await get('/health')).json();
+  const RELEASE = String(healthEarly.version || '');
+  check('manifest: version is the release version', man.version === RELEASE && /^\d+\.\d+\.\d+$/.test(RELEASE), man.version + ' vs ' + RELEASE);
   check('manifest: CORS open', (mRes.headers.get('access-control-allow-origin') || '') === '*', mRes.headers.get('access-control-allow-origin'));
 
   console.log('\n── listing (the AnantPlay auto-pick shape) ──');
@@ -62,7 +67,7 @@ async function main() {
 
   console.log('\n── version parity across bodies ──');
   const health = await (await get('/health')).json();
-  check('/health: 200 + version', health.ok === true && health.version === '5.2.1', health.version);
+  check('/health: 200 + version', health.ok === true && health.version === RELEASE, health.version);
   check('/health: 9-source fleet', Array.isArray(health.sources) && health.sources.length === 9,
     Array.isArray(health.sources) ? health.sources.length : health.sources);
   const status = await get('/api/status');
@@ -71,7 +76,7 @@ async function main() {
   check('/api/diag: 200 + no-store', diag.status === 200 && /no-store/.test(diag.headers.get('cache-control') || ''),
     diag.headers.get('cache-control'));
   const diagJ = await diag.json();
-  check('/api/diag: version parity', diagJ.version === '5.2.1', diagJ.version);
+  check('/api/diag: version parity', diagJ.version === RELEASE, diagJ.version);
   check('/api/diag: no secret material in the body',
     !/AIza[0-9A-Za-z_-]{20,}|gsk_[0-9A-Za-z_-]{20,}/.test(JSON.stringify(diagJ)));
 

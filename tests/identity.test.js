@@ -179,6 +179,10 @@ test('dedupeAndRank: forced/HI sinks within its tier', () => {
 });
 
 // ── §4 the full listing: junk-only sin bucket falls back to the translation ──
+// v5.3: the mock also answers an English source (the real world always has one
+// for a known title) — under the honest no-source rule a title with NOTHING
+// anywhere gets an empty listing, so the junk-sin→auto fallback needs a real
+// translation base to stay honest.
 test('listing: a junk-only Sinhala bucket yields ONLY the auto-translated entry', async () => {
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
@@ -194,7 +198,15 @@ test('listing: a junk-only Sinhala bucket yields ONLY the auto-translated entry'
     if (u.indexOf('zoom.lk/matrix-resurrections') >= 0) {
       return new Response('<a href="https://zoom.lk/sub-download/98765">download</a> tt20969586', { status: 200 });
     }
-    if (u.indexOf('rest.opensubtitles.org') >= 0) return new Response(JSON.stringify([]), { status: 200 });
+    if (u.indexOf('rest.opensubtitles.org') >= 0) {
+      // an English source exists (the auto entry has a real translation base)
+      if (u.indexOf('sublanguageid-eng') >= 0) {
+        return new Response(JSON.stringify([
+          { IDSubtitleFile: '5', SubDownloadLink: 'https://dl.opensubtitles.org/en/download/src-api/vrf-x/filead/5.gz', SubLanguageID: 'eng', SubFileName: 'The.Matrix.1999.srt', MovieReleaseName: 'The.Matrix.1999.720p', SubFormat: 'srt', SubHearingImpaired: '0', SubBad: '0', SubDownloadsCnt: '99' },
+        ]), { status: 200 });
+      }
+      return new Response(JSON.stringify([]), { status: 200 });
+    }
     if (u.indexOf('strem.io') >= 0) return new Response(JSON.stringify({ subtitles: [] }), { status: 200 });
     if (u.indexOf('thesubtitledb.org') >= 0) return new Response(JSON.stringify({ subtitles: { items: [] } }), { status: 200 });
     if (u.indexOf('piratelk') >= 0 || u.indexOf('baiscope') >= 0 || u.indexOf('subz') >= 0) return new Response('User-agent: *\nDisallow: /', { status: 200 });

@@ -327,16 +327,16 @@ test('errorJobIsStale: a v5.0-shaped poisoned no-source entry (no schemaVer) is 
 });
 
 test('errorJobIsStale: a fresh v5.1 no-source is authoritative for 15 minutes only', () => {
-  const fresh = { status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: Date.now() - 60 * 1000 };
+  const fresh = { status: 'error', errorCode: 'no-source', schemaVer: 53, updatedAt: Date.now() - 60 * 1000 };
   assert.equal(errorJobIsStale(fresh), false);
-  const fifteenMin = { status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: Date.now() - 15 * 60 * 1000 - 1000 };
+  const fifteenMin = { status: 'error', errorCode: 'no-source', schemaVer: 53, updatedAt: Date.now() - 15 * 60 * 1000 - 1000 };
   assert.equal(errorJobIsStale(fifteenMin), true, 'never forever');
 });
 
 test('errorJobIsStale: download/provider failures expire after 60 seconds', () => {
-  const fresh = { status: 'error', errorCode: 'download-failed', schemaVer: 52, updatedAt: Date.now() - 30 * 1000 };
+  const fresh = { status: 'error', errorCode: 'download-failed', schemaVer: 53, updatedAt: Date.now() - 30 * 1000 };
   assert.equal(errorJobIsStale(fresh), false);
-  const old = { status: 'error', errorCode: 'provider-failed', schemaVer: 52, updatedAt: Date.now() - 61 * 1000 };
+  const old = { status: 'error', errorCode: 'provider-failed', schemaVer: 53, updatedAt: Date.now() - 61 * 1000 };
   assert.equal(errorJobIsStale(old), true);
 });
 
@@ -354,7 +354,7 @@ test('putJob: error jobs carry the KV TTL (no-source 900 s, others 60 s)', async
   await putJob(env, { id: 'movie:tt0000002:0:0', status: 'done' });
   const donePut = kv.puts.find((p) => p.k === 'job:movie:tt0000002:0:0');
   assert.equal(donePut.opts, undefined);
-  assert.equal(SCHEMA_VER, 52); // v5.2 — the schema/token bump
+  assert.equal(SCHEMA_VER, 53); // v5.3 — the schema/token bump
 });
 
 test('/sub/v5: a POISONED pre-5.1 no-source KV entry auto-retries instead of answering 404 forever', async () => {
@@ -409,7 +409,7 @@ test('/sub/v5?fresh=1: a FRESH no-source is bypassed and retried on demand', asy
   const kv = kvMock();
   const token = v5JobToken('movie', 'tt0133093', 0, 0, 'si');
   await kv.put('job:movie:tt0133093:0:0', JSON.stringify({
-    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'no-source', schemaVer: 52,
+    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'no-source', schemaVer: 53,
     updatedAt: Date.now(), lang: 'si', error: 'no subtitle source found in any language (English, Hindi, Tamil, Spanish, French, Korean, Japanese)',
   }));
   const origFetch = globalThis.fetch;
@@ -497,7 +497,7 @@ test('/sub/v5 error responses carry the REAL errorCode + land in the diag ring',
   const kv = kvMock();
   const token = v5JobToken('movie', 'tt0133093', 0, 0, 'si');
   await kv.put('job:movie:tt0133093:0:0', JSON.stringify({
-    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'provider-failed', schemaVer: 52,
+    id: 'movie:tt0133093:0:0', status: 'error', errorCode: 'provider-failed', schemaVer: 53,
     updatedAt: Date.now(), lang: 'si', error: 'all translation providers failed — gemini: 429 quota',
   }));
   const r = await handleRequest(new Request(ORIGIN + '/sub/' + token + '.srt'), { SUBS_KV: kv }, { waited: [], waitUntil() {} });
@@ -602,11 +602,11 @@ test('Tab 4 UI: the E2E button + panel exist; the flow is textContent-only', asy
 });
 
 test('version: 5.1.0 everywhere the contract reads it', async () => {
-  assert.equal(PIPELINE_VERSION, '5.2.1');
+  assert.equal(PIPELINE_VERSION, '5.3.0');
   const m = manifestBody('https://x.example');
-  assert.equal(m.version, '5.2.1');
+  assert.equal(m.version, '5.3.0');
   const h = await (await handleRequest(new Request(ORIGIN + '/api/diag'), { SUBS_KV: kvMock() })).json();
-  assert.equal(h.version, '5.2.1');
+  assert.equal(h.version, '5.3.0');
   assert.ok(h.subrequests && typeof h.subrequests.used === 'number', 'the live subrequest budget is reported');
 });
 

@@ -48,11 +48,11 @@ function kvMock() {
 // ── §1 old-schema jobs are stale and re-run ─────────────────────────────────
 test('a v5.1-schema (51) stored error job is STALE — auto-healed on the next request', () => {
   const stale51 = { status: 'error', errorCode: 'no-source', schemaVer: 51, updatedAt: Date.now() - 1000 };
-  const fresh52 = { status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: Date.now() - 1000 };
+  const fresh52 = { status: 'error', errorCode: 'no-source', schemaVer: 53, updatedAt: Date.now() - 1000 };
   check('schemaVer 51 → stale immediately', errorJobIsStale(stale51) === true);
   check('schemaVer 52 + fresh → still authoritative', errorJobIsStale(fresh52) === false);
-  check('SCHEMA_VER is 52', SCHEMA_VER === 52);
-  check('TOKEN_SCHEMA is v52', TOKEN_SCHEMA === 'v52');
+  check('SCHEMA_VER is 53', SCHEMA_VER === 53);
+  check('TOKEN_SCHEMA is v53', TOKEN_SCHEMA === 'v53');
 });
 
 test('a DONE v5.1 job re-runs under v5.2 (the schema bump invalidates the artifact chain)', async () => {
@@ -77,13 +77,13 @@ test('a DONE v5.1 job re-runs under v5.2 (the schema bump invalidates the artifa
 test('v5 job/human tokens carry the schema version — new URLs after a bump', () => {
   const tok = v5JobToken('movie', 'tt0133093', 0, 0, 'si');
   const payload = JSON.parse(Buffer.from(tok.slice(2).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
-  check('the payload carries v: 52', payload.v === 52, JSON.stringify(payload));
+  check('the payload carries v: 53', payload.v === 53, JSON.stringify(payload));
   // the human token carries the episode identity too
   const { v5HumanToken } = await_import();
   const htok = v5HumanToken('https://zoom.lk/sub-download/9', 'sin', 'rel', 2, 5);
   const hp = JSON.parse(Buffer.from(htok.slice(2).replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
   check('the human token carries s/e', hp.s === 2 && hp.e === 5, JSON.stringify(hp));
-  check('the human token carries v: 52', hp.v === 52);
+  check('the human token carries v: 53', hp.v === 53);
 });
 
 function await_import() {
@@ -113,19 +113,29 @@ test('the hum: search cache key is v52-suffixed and pre-v5.2 rows are bypassed',
       type: 'movie', imdb: 'tt0133093', title: 'The Matrix', year: '1999', wantOsCodes: ['sin', 'tam', 'eng'],
     });
     check('the unstamped pre-v5.2 row is NOT served', (r.byLang.sin || []).every((x) => x.identity), JSON.stringify(r.byLang.sin));
-    const newKey = kv.puts.map((p) => p.k).find((k) => k.startsWith('hum:') && k.endsWith(':v52'));
-    check('the fresh search was cached under a v52-suffixed key', !!newKey, JSON.stringify(kv.puts.map((p) => p.k).slice(0, 3)));
+    const newKey = kv.puts.map((p) => p.k).find((k) => k.startsWith('hum:') && k.endsWith(':v53'));
+    check('the fresh search was cached under a v53-suffixed key', !!newKey, JSON.stringify(kv.puts.map((p) => p.k).slice(0, 3)));
   } finally { globalThis.fetch = origFetch; }
 });
 
 // ── §4 warm-cache continuous episodes keep their identities ─────────────────
+// v5.3: the mock answers an English source per episode (episode-scoped), so the
+// auto entry has a real translation base — under the honest no-source rule a
+// title with NOTHING anywhere gets an empty listing, and this section's
+// subject is cross-episode identity, not the no-source verdict.
 test('warm-cache continuous episodes: E01→E02→E03 listings never cross identities', async () => {
   const kv = kvMock();
   const origFetch = globalThis.fetch;
   globalThis.fetch = async (url) => {
     const u = String(url);
     if (u.indexOf('v3-cinemeta.strem.io') >= 0) return new Response(JSON.stringify({ meta: { name: 'Dark Matters', releaseInfo: '2015' } }), { status: 200 });
-    if (u.indexOf('rest.opensubtitles.org') >= 0) return new Response(JSON.stringify([]), { status: 200 });
+    if (u.indexOf('rest.opensubtitles.org') >= 0) {
+      const m = /imdbid-(\d+).*season-(\d+)(?:\/episode-(\d+))?/.exec(u);
+      const ep = m && m[3] ? Number(m[3]) : 1;
+      return new Response(JSON.stringify([
+        { IDSubtitleFile: String(100 + ep), SubDownloadLink: 'https://dl.opensubtitles.org/en/download/src-api/vrf-x/filead/' + (100 + ep) + '.gz', SubLanguageID: 'eng', SubFileName: 'Dark.Matters.S01E' + String(ep).padStart(2, '0') + '.srt', MovieReleaseName: 'Dark.Matters.S01E' + ep + '.720p', SubFormat: 'srt', SubHearingImpaired: '0', SubBad: '0', SubDownloadsCnt: '10' },
+      ]), { status: 200 });
+    }
     if (u.indexOf('strem.io') >= 0) return new Response(JSON.stringify({ subtitles: [] }), { status: 200 });
     if (u.indexOf('thesubtitledb.org') >= 0) return new Response(JSON.stringify({ subtitles: { items: [] } }), { status: 200 });
     if (u.indexOf('piratelk') >= 0 || u.indexOf('zoom') >= 0 || u.indexOf('baiscope') >= 0 || u.indexOf('subz') >= 0) return new Response('User-agent: *\nDisallow: /', { status: 200 });
@@ -269,7 +279,7 @@ const readRepo = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 test('release version is identical in package.json, package-lock.json and PIPELINE_VERSION', () => {
   const pkg = JSON.parse(readRepo('package.json'));
   const lock = JSON.parse(readRepo('package-lock.json'));
-  check('package.json version is 5.2.1', pkg.version === '5.2.1', pkg.version);
+  check('package.json version is 5.3.0', pkg.version === '5.3.0', pkg.version);
   check('package-lock.json version matches package.json', lock.version === pkg.version, lock.version + ' vs ' + pkg.version);
   check('package-lock.json root packages[""].version matches', lock.packages && lock.packages[''] && lock.packages[''].version === pkg.version,
     lock.packages && lock.packages[''] && lock.packages[''].version);

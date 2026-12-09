@@ -162,6 +162,51 @@ function strongTitleMatch(postTitle, searchedTitle, year) {
   return { ok: true, reason: 'all title tokens + sequel markers + year match' };
 }
 
+/**
+ * v5.3 (Owner Fix 4): a strict name-vs-name identity check for API answers
+ * that carry their OWN title (TheSubtitleDB's `title.name`, a search hit's
+ * `MovieName`). Unlike strongTitleMatch (built for POST TITLES, where the
+ * year must be printed in the text), this compares two proper names:
+ *   · every stopword-filtered token of the REQUESTED title must appear in the
+ *     candidate name (order-free);
+ *   · the candidate may not carry sequel/part markers the requested title
+ *     lacks ("Dune: Part Two" never answers a "Dune" request);
+ *   · a year mismatch (when both print one) rejects.
+ * A requested title with no word tokens cannot be verified — the gate then
+ * passes with a stated reason (the caller only enforces this gate when it
+ * KNOWS a title).
+ */
+function strictNameMatch(candidate, requested, year) {
+  const want = titleTokens(requested);
+  if (!want.length) return { ok: true, reason: 'no requested tokens — nothing to verify' };
+  const have = new Set(titleTokens(candidate));
+  for (const w of want) {
+    if (!have.has(w)) return { ok: false, reason: 'candidate name lacks "' + w + '"' };
+  }
+  // v5.3: SYMMETRIC containment — the candidate may not carry significant tokens
+  // the requested title lacks ("The Matrix Reloaded" is NOT "The Matrix");
+  // "Dune" vs "Dune: Part Two" rejects in BOTH directions (the sequel-number
+  // markers below cover the word-spelled forms).
+  const wantSet = new Set(want);
+  for (const t of titleTokens(candidate)) {
+    if (!wantSet.has(t)) return { ok: false, reason: 'candidate name carries "' + t + '" the request lacks' };
+  }
+  const wantNums = want.filter((t) => /^\d+$/.test(t));
+  for (const n of sequelMarkersOf(candidate)) {
+    if (!wantNums.includes(n)) return { ok: false, reason: 'candidate name carries sequel marker ' + n + ' the request lacks' };
+  }
+  const candNums = titleTokens(candidate).filter((t) => /^\d+$/.test(t));
+  for (const n of sequelMarkersOf(requested)) {
+    if (!candNums.includes(n)) return { ok: false, reason: 'requested sequel marker ' + n + ' missing in the candidate' };
+  }
+  const wantYear = String(year || '').trim();
+  const candYear = yearOf(candidate);
+  if (/^\d{4}$/.test(wantYear) && /^\d{4}$/.test(candYear) && wantYear !== candYear) {
+    return { ok: false, reason: 'year mismatch: ' + candYear + ' vs ' + wantYear };
+  }
+  return { ok: true, reason: 'all requested title tokens present in the candidate name' };
+}
+
 // ── 3. episode evidence ─────────────────────────────────────────────────────
 
 /** The anchored SxxExx family: s01e02, 1x02. Each pattern refuses digits
@@ -290,6 +335,6 @@ function fpsEvidenceOf(name) {
 
 export {
   TITLE_STOPWORDS, SEQUEL_WORDS,
-  yearOf, yearsOf, titleTokens, sequelMarkersOf, strongTitleMatch,
+  yearOf, yearsOf, titleTokens, sequelMarkersOf, strongTitleMatch, strictNameMatch,
   episodeEvidenceIn, episodeGateOf, looksForcedOrHi, fpsEvidenceOf,
 };

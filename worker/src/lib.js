@@ -591,7 +591,17 @@ async function readPageText(res, maxBytes) {
   return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
-/** fetch() wrapper: allowlist + per-hop redirect re-validation + timeout + size cap. */
+/** fetch() wrapper: allowlist + per-hop redirect re-validation + timeout + size cap.
+ *  v5.3 (Owner Fix 2): the OpenSubtitles legacy download handshake. dl.opensubtitles.org
+ *  gates a first hit behind a same-site session-cookie bounce (302 →
+ *  www.opensubtitles.org/en/captcha2/redirect-…  which only sets PHPSESSID and
+ *  points back at the download — a browser never solves anything). The pre-v5.3
+ *  code followed the redirect WITHOUT the cookie, hit the bot wall (401/403 from
+ *  the Workers egress — every legacy OS download 502'd, live-proven on
+ *  tt0111161/tt0903747) and gave up. Now the handshake's Set-Cookie is captured
+ *  and the ORIGINAL URL is retried with it — exactly the browser's own flow.
+ *  The cookie is only ever sent back to the same allowlisted opensubtitles.org
+ *  host family, never to a redirect target and never off-site. */
 async function safeFetchBytes(rawUrl, opts) {
   const o = opts || {};
   const headers = o.headers || { 'User-Agent': OS_UA, 'Accept': '*/*' };
@@ -607,16 +617,39 @@ async function safeFetchBytes(rawUrl, opts) {
       if (v !== undefined && v !== null && String(v) !== '') url.searchParams.set(k, String(v));
     }
   }
-  for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+  const isOsHost = (u) => /(^|\.)opensubtitles\.(org|com)$/.test(String(u.hostname || '').toLowerCase());
+  const originalUrl = url.toString();
+  let cookie = '';          // the OpenSubtitles session cookie (same-site only)
+  let osHandshakes = 0;     // bounded: one retry per captured cookie
+  for (let hop = 0; hop <= MAX_REDIRECTS + osHandshakes; hop++) {
     noteFetchBudget();
+    const hopHeaders = cookie ? { ...headers, Cookie: cookie } : headers;
     const res = await fetch(url.toString(), {
-      headers,
+      headers: hopHeaders,
       redirect: 'manual',
       signal: typeof AbortSignal !== 'undefined' && AbortSignal.timeout ? AbortSignal.timeout(o.timeoutMs || UPSTREAM_TIMEOUT_MS) : undefined,
     });
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get('location');
       if (!loc) throw new Error('upstream redirect without a location');
+      if (osHandshakes < 1 && isOsHost(url) && String(loc).indexOf('/captcha2/redirect') >= 0) {
+        const scRaw = [];
+        try { scRaw.push(String(res.headers.get('set-cookie') || '')); } catch (e) { /* header absent */ }
+        try {
+          if (typeof res.headers.getAll === 'function') scRaw.push(...res.headers.getAll('set-cookie').map(String));
+        } catch (e) { /* not all runtimes implement getAll */ }
+        const m = /(?:^|;\s*|,\s*)(PHPSESSID=[^;,\s]+)/.exec(scRaw.filter(Boolean).join('; '));
+        let bounceOk = false;
+        try { bounceOk = isOsHost(new URL(loc, url)); } catch (e) { bounceOk = false; }
+        if (m && bounceOk) {
+          // retry the ORIGINAL download URL carrying the handshake's session
+          // cookie — the browser's own flow, cookie scoped to the OS hosts
+          cookie = m[1];
+          osHandshakes++;
+          url = assertSafeUpstreamUrl(originalUrl, o);
+          continue;
+        }
+      }
       url = assertSafeUpstreamUrl(new URL(loc, url).toString(), o); // every hop re-checked
       continue;
     }

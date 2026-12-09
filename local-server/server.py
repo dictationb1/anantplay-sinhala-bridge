@@ -67,7 +67,7 @@ STORE = ROOT / "local-server" / "subs"
 # equal worker/src/pipeline.js PIPELINE_VERSION and package.json "version" —
 # tests/version.test.js enforces all three agree, so a partial bump fails a
 # gate instead of shipping a server that reports a stale version.
-PIPELINE_VERSION = "5.2.1"
+PIPELINE_VERSION = "5.3.0"
 TTL = 24 * 3600
 UA_OS = "TemporaryUserAgent"                            # OpenSubtitles legacy REST UA (SubOs.java:26)
 UA_GENERIC = "Mozilla/5.0 (X11; Linux x86_64) AnantPlaySiBridge/2.1 (local)"

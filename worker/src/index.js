@@ -58,7 +58,7 @@ import {
 } from './lib.js';
 
 import {
-  PIPELINE_VERSION, JOB_ID_RE, jobIdOf,
+  PIPELINE_VERSION, JOB_ID_RE, jobIdOf, TRANSLATE_DEADLINE_MS, STALLED_MS,
   cinemetaResolve, cinemetaMeta, flattenLikeAnantPlay, parseTsMs, buildPairedCues,
   makeBatches, ensureSubtitleJob, resumeTranslationJob, getPaired, jobForToken,
   translateDirectSub, translateBatchRobust as pipelineTranslateBatchRobust,
@@ -66,11 +66,12 @@ import {
   parseStremioId, stremioSubtitleEntries, langJobIdOf, metaOf,
   v5JobToken, v5HumanToken, decodeV5JobToken, decodeV5HumanToken, jobIsStale,
 } from './pipeline.js';
-import { LANGUAGES, CHIP_LANGS, DEFAULT_LANG, pivotCandidatesFor } from './languages.js';
+import { LANGUAGES, CHIP_LANGS, DEFAULT_LANG, pivotCandidatesFor, langOf } from './languages.js';
 import { chainOf, providerStatus, DEFAULT_CHAIN, geminiTranslateCues, paConfigured } from './providers.js';
 import { searchHumanSubsCached, sourceFleet } from './sources.js';
 import { diagBody, diagResponse, sourceHealth, providerHealth, runProbe } from './diag.js';
 import { recordEvent, ringEvents, ringLastFor, resetRing, scrubSecrets, redactEnvSecrets, diagLimits } from './ring.js';
+import { kickValidation, rankValidated, poisonSubval } from './validate.js';
 import {
   isAudioType, transcribeAudio, groqConfigured, groqWhisperTranscribe, cuesToSrt,
   segmentsToCues, wordsToCues, transcriptToCues,
@@ -219,29 +220,58 @@ async function cinemetaContextViaKv(env, type, imdb) {
 
 /** v5: GET /subtitles/:type/:id.json — the PURE path Official AnantPlay calls
  *  (Subs.find() sends NO query params). Builds the ranked `subtitles` array:
- *    Sinhala group (Sri Lankan human → global human → Whisper-ai → auto-translated)
+ *    Sinhala group (validated human → pending human → auto-translated)
  *    Tamil group (same order) · English (human/Whisper-ai only).
  *  The whole human search is KV-cached per title for 6 h; the auto entries are
  *  deterministic self-describing tokens, so the listing stays cacheable while
  *  the download lazily starts the exact job it names.
  *  v5.2: the YEAR is resolved from Cinemeta and passed into the source matching
  *  EXACTLY like the lazy job path — listing and job paths now agree on
- *  title + year, so a listing hit and a lazy job start match the same posts. */
-async function listSubtitles(url, env, request, type, idSeg) {
+ *  title + year, so a listing hit and a lazy job start match the same posts.
+ *  v5.3 (Owner Fixes 1/4/5/8 — the playback-failure overhaul):
+ *    · UNKNOWN-ID GATE — an id Cinemeta does not know (typo'd/garbage id, an
+ *      id with no metadata) gets an EMPTY listing, never auto-translated
+ *      options or another movie's files (live-proven: tt9999999 answered a
+ *      "Rich Man Poor Woman" file; tt0000001/Carmencita got auto entries that
+ *      could never finish). A Cinemeta OUTAGE (unreachable) does NOT empty
+ *      real titles — unknown and unreachable are different verdicts.
+ *    · VALIDATION-FIRST RANKING — the top human rows are downloaded and
+ *      verified in the background (kickValidation) and the listing ranks
+ *      validated-ok rows first, drops validated-bad rows and keeps unverified
+ *      rows after the good ones. A validated row is also PRE-FETCHED under
+ *      its token, so the player's download is an instant cache hit.
+ *    · EARLY JOB START — when the auto entry is listed, its translation job
+ *      starts NOW in the background (listing time), not at the player's first
+ *      /sub poll, so it is ready inside AnantPlay's ~35 s retry budget.
+ *    · HONEST NO-SOURCE — when the whole fleet AND every fast pivot probe is
+ *      empty, a fresh no-source verdict is recorded and the auto entries are
+ *      hidden: a title with no subtitle source anywhere answers EMPTY, not a
+ *      202/502 first entry that can never succeed. */
+async function listSubtitles(url, env, request, ctx, type, idSeg) {
   const vid = parseStremioId(idSeg);
   if (!vid) return json({ ok: false, error: 'bad id (want tt1234567 or tt1234567:1:2)', subtitles: [] }, 400);
   const { imdb, season, episode } = vid;
   // a title AND year for the Lankan search boxes — Cinemeta, KV-cached 30 days
   let titleHint = String(url.searchParams.get('title') || '').slice(0, 120);
   let yearHint = String(url.searchParams.get('year') || '').slice(0, 4);
+  let meta = null;
   if (!titleHint || !yearHint) {
     try {
-      const meta = await metaOf(env, type, imdb);
+      meta = await metaOf(env, type, imdb);
       if (meta) {
         if (!titleHint) titleHint = String(meta.name || '').slice(0, 120);
         if (!yearHint) yearHint = String(meta.year || '').slice(0, 4);
       }
     } catch (e) { /* the Lankan legs simply stay off without a title */ }
+  }
+  // v5.3 (Owner Fix 4): UNKNOWN IDENTITY — nothing may be offered for a title
+  // that does not exist (no auto-translated options, no foreign files, no
+  // doomed background jobs).
+  if (meta && meta.unknown) {
+    return json({
+      ok: true, version: PIPELINE_VERSION, subtitles: [], unknown: true,
+      reason: 'no Cinemeta metadata for this id — the title is not known to exist',
+    }, 200, { 'Cache-Control': 'public, max-age=60, stale-while-revalidate=600' });
   }
   const fleet = await searchHumanSubsCached(env, {
     type, imdb, season, episode, title: titleHint, year: yearHint,
@@ -259,8 +289,93 @@ async function listSubtitles(url, env, request, type, idSeg) {
     const isFreshNoSource = job && job.status === 'error' && job.errorCode === 'no-source' && !errorJobIsStale(job);
     jobStates[langCode] = isFreshNoSource ? 'no-source' : (job ? job.status : null);
   }
+  // v5.3 (Owner Fix 5c — the honest no-source): when the ENTIRE combined fleet
+  // (sin + tam + eng over every source) is empty AND no job has already
+  // produced a verdict, run the SAME fast pivot probes the lazy job would run
+  // (hi/es/fr/ko/ja at TheSubtitleDB + the Stremio addon — 2 subrequests each,
+  // hum-cached) so the listing itself can prove there is nothing to translate.
+  // A proven-empty title records fresh no-source verdicts and lists NO auto
+  // entries — an honest empty answer instead of a 202 first entry that can
+  // never succeed (live-proven on tt0000001/Carmencita: the auto entry 202'd
+  // on a doomed job for a 19-second 1894 film).
+  const fleetEmpty = ['sin', 'tam', 'eng'].every((os) => !((fleet.byLang || {})[os] || []).length);
+  if (fleetEmpty && !jobStates.si && !jobStates.ta && !url.searchParams.get('fresh')) {
+    let anyPivot = false;
+    const probeLangs = [...new Set(pivotCandidatesFor('si').concat(pivotCandidatesFor('ta')))]
+      .filter((l) => l !== 'en' && l !== 'si' && l !== 'ta');   // the fleet covered en/si/ta
+    for (const lang of probeLangs) {
+      const os = langOf(lang).osCode;
+      try {
+        const probe = await searchHumanSubsCached(env, {
+          type, imdb, season, episode, title: '', wantOsCodes: [os], fastOnly: true,
+        });
+        if (((probe.byLang || {})[os] || []).length) { anyPivot = true; break; }
+      } catch (e) { /* a failed probe leg is NOT proof of absence — stay honest */ }
+    }
+    if (!anyPivot) {
+      // no source ANYWHERE (the same verdict the lazy job would eventually
+      // reach, proven now, at listing time)
+      const searchFailed = !!(fleet.failed && fleet.failed.length);
+      if (!searchFailed) {
+        await negativeJob(env, langJobIdOf(type, imdb, season, episode, 'si'), 'si', 'no-source',
+          'no subtitle source found in any language (proven at listing time)');
+        await negativeJob(env, langJobIdOf(type, imdb, season, episode, 'ta'), 'ta', 'no-source',
+          'no subtitle source found in any language (proven at listing time)');
+        jobStates.si = 'no-source';
+        jobStates.ta = 'no-source';
+      }
+    }
+  }
+  // v5.3 (Owner Fix 1/8): the validation pass — ok rows first, bad rows gone.
+  // Pending rows stay listed (ranked after ok rows); the background kick
+  // (below) turns them into ok/bad before the next listing.
+  const humanByLang = await rankValidated(env, fleet.byLang, { season, episode });
+  // v5.3 (Owner Fix 5b — ready at playback): the auto job starts at LISTING
+  // time (background), so the first /sub poll is already mid-translation and
+  // lands inside AnantPlay's ~35 s retry budget. Guarded (jobstart bucket) and
+  // ctx-gated: a node test harness without ctx keeps the old lazy behavior.
+  const autoVisible = jobStates.si !== 'no-source' || jobStates.ta !== 'no-source';
+  if (ctx && typeof ctx.waitUntil === 'function') {
+    const extraHosts = env && env.ALLOWED_SUB_HOSTS ? String(env.ALLOWED_SUB_HOSTS).split(',') : [];
+    const subsourceKey = String(request.headers.get('X-Subsource-Key') || (env && env.SUBSOURCE_API_KEY) || '').trim();
+    // (a) validate the unvalidated top human rows (sin + tam)
+    const wantValidate = ['sin', 'tam'].some((os) =>
+      ((humanByLang || {})[os] || []).slice(0, 3).some((r) => !r.validated));
+    if (wantValidate) {
+      const g = await rateLimit(env, request, 'validate');
+      if (g.ok) {
+        ctx.waitUntil(kickValidation(env, humanByLang, {
+          season, episode, langs: ['sin', 'tam'], extraHosts, subsourceKey,
+        }).catch(() => {}));
+      } else {
+        recordEvent('guard', 'validate', 'throttled', 202, 0, 'validation budget exhausted — rows stay pending (limit ' + g.limit + '/h)');
+      }
+    }
+    // (b) start the auto translation early (the si job first; ta next)
+    if (autoVisible && jobStates.si !== 'done' && jobStates.si !== 'translating') {
+      const g = await rateLimit(env, request, 'jobstart');
+      if (g.ok) {
+        const siJobId = langJobIdOf(type, imdb, season, episode, 'si');
+        const kick = ensureSubtitleJob(env, ctx, {
+          type, imdb, season, episode, lang: 'si', fresh: false,
+          title: titleHint, year: yearHint,
+          subdlKey: String(request.headers.get('X-SubDL-Key') || ''),
+          subsourceKey: String(request.headers.get('X-Subsource-Key') || ''),
+          headers: request.headers,
+        }).then((r) => {
+          // v5.3: the early start persists its verdicts exactly like the /sub
+          // lazy-start path — a proven no-source here hides the auto entry on
+          // every later listing (the honest empty answer).
+          if (r && r.needsKey) return negativeJob(env, siJobId, 'si', 'needs-key', r.needsKey);
+          if (r && r.notFound && r.errorCode) return negativeJob(env, siJobId, 'si', r.errorCode, r.error);
+          return (r && r.started) || Promise.resolve();
+        }).catch(() => {});
+        ctx.waitUntil(kick);
+      }
+    }
+  }
   const entries = stremioSubtitleEntries(url.origin, {
-    type, imdb, season, episode, human: fleet.byLang, jobStates,
+    type, imdb, season, episode, human: humanByLang, jobStates,
   });
   return json({
     ok: true, version: PIPELINE_VERSION, subtitles: entries,
@@ -457,14 +572,20 @@ function srtResponse(request, text, job) {
 /** v5: record a negative job (no-source / needs-key / download-failed) so the
  *  lazy-start retries do not re-search the whole fleet on every poll, and the
  *  listing can hide the auto entry when there is provably nothing to translate.
- *  v5.1: every negative job is stamped schemaVer 51 and EXPIRES — a no-source
+ *  v5.1: every negative job is stamped schemaVer 51+ and EXPIRES — a no-source
  *  after 15 minutes, any other failure after 60 seconds (putJob's TTL logic) —
- *  so a poisoned entry can never answer 404 forever. */
+ *  so a poisoned entry can never answer 404 forever.
+ *  v5.3: the job record carries the REAL season/episode (parsed from the job
+ *  id — the old hardcoded 0/0 made episode negative jobs look like movie jobs
+ *  in diagnostics). */
 async function negativeJob(env, jobId, lang, errorCode, error) {
   const { putJob } = await import('./pipeline.js');
+  const parts = String(jobId).split(':');   // movie|series : tt… : season : episode [:lang]
+  const season = parts.length >= 4 ? Math.max(0, Math.min(999, Number(parts[2]) || 0)) : 0;
+  const episode = parts.length >= 4 ? Math.max(0, Math.min(9999, Number(parts[3]) || 0)) : 0;
   await putJob(env, {
-    id: jobId, type: jobId.split(':')[0], imdb: jobId.split(':')[1] || null,
-    season: 0, episode: 0, status: 'error', errorCode, lang,
+    id: jobId, type: parts[0] === 'series' ? 'series' : 'movie', imdb: parts[1] || null,
+    season, episode, status: 'error', errorCode, lang,
     error: String(error || errorCode).slice(0, 300),
     siToken: null, enToken: null, cues: 0, source: 'none',
     quality: null, polishStatus: 'off', createdAt: Date.now(),
@@ -611,7 +732,6 @@ async function handleRequest(request, env, ctx) {
     const body = await diagBody(env, request, url);
     return diagResponse(body, env, request);
   }
-
   // ── v5: the manifest (the ONE URL pasted into Official AnantPlay) ──
   if (p === '/manifest.json' && (request.method === 'GET' || request.method === 'HEAD')) {
     return json(manifestBody(url.origin));
@@ -663,6 +783,20 @@ async function handleRequest(request, env, ctx) {
         //    job.errorCode is returned (and logged to the diag ring) while it
         //    is still fresh; stale entries (schemaVer < 51, or no-source older
         //    than 15 min, or other failures older than 60 s) auto-retry.
+        //
+        //    v5.3 (Owner Fix 5 — the stall + the deadline, live-proven on the
+        //    Dune Part Two job: progress 0.667 for 10+ minutes, every poll a
+        //    202, the player gave up):
+        //      · STALLED (no progress update for STALLED_MS) → the job is
+        //        RESUMED right here in the background (the v5.2.1 resume logic
+        //        only lived in ensureSubtitleJob, which the /sub poll path
+        //        never calls — a dead isolate's half-finished job 202'd
+        //        forever). One attempt per poll, single-flight locked.
+        //      · DEADLINE (translating for > TRANSLATE_DEADLINE_MS) → the job
+        //        fails HONESTLY (provider-failed, 60 s TTL): the player gets
+        //        a 502 it can fall back from (v5.3 AnantPlay fallback patch)
+        //        instead of an endless 202, and the next request restarts the
+        //        pipeline fresh.
         const jobId = langJobIdOf(jobTok.type, jobTok.imdb, jobTok.season, jobTok.episode, jobTok.lang);
         const wantFresh = url.searchParams.get('fresh') === '1';
         let job = null;
@@ -680,7 +814,38 @@ async function handleRequest(request, env, ctx) {
           if (done !== null) return srtResponse(request, done, job);
           // the artifact vanished (KV eviction): fall through to a lazy restart
         }
-        if (job && job.status === 'translating' && !wantFresh && !stale) return pendingResponse(job);
+        if (job && job.status === 'translating' && !wantFresh && !stale) {
+          // v5.3: the honest DEADLINE — a job that cannot finish inside
+          // TRANSLATE_DEADLINE_MS fails instead of 202-ing forever.
+          const ageMs = Date.now() - (job.startedAt || job.createdAt || 0);
+          if (ageMs > TRANSLATE_DEADLINE_MS) {
+            const { putJob } = await import('./pipeline.js');
+            await putJob(env, {
+              ...job, status: 'error', errorCode: 'provider-failed',
+              error: 'translation exceeded the ' + Math.round(TRANSLATE_DEADLINE_MS / 60000)
+                + '-minute deadline (stalled at progress ' + ((job.done || 0) + '/' + (job.total || '?'))
+                + ') — failed honestly so the player can fall back; a fresh retry is allowed in 60 s',
+            }).catch(() => {});
+            recordEvent('job', jobId, 'deadline', 'provider-failed', 0,
+              'translating for ' + Math.round(ageMs / 60000) + ' min — honest failure instead of an endless 202');
+            return json({
+              ok: false, status: 'error', errorCode: 'provider-failed', jobId, lang: jobTok.lang,
+              error: 'translation exceeded the deadline — the subtitle was not ready in time',
+              hint: 'this error auto-retries after 60 s (or ?fresh=1 now)',
+            }, 502, { 'Retry-After': '30', 'Cache-Control': 'no-store' });
+          }
+          // v5.3: the STALLED resume — only the lock holder actually runs.
+          if (ctx && typeof ctx.waitUntil === 'function' && Date.now() - (job.updatedAt || 0) > STALLED_MS) {
+            const resume = ensureSubtitleJob(env, ctx, {
+              type: jobTok.type, imdb: jobTok.imdb, season: jobTok.season, episode: jobTok.episode,
+              lang: jobTok.lang, fresh: false,
+            }).then((r) => (r && r.started) || Promise.resolve()).catch(() => {});
+            ctx.waitUntil(resume);
+            recordEvent('job', jobId, 'stall-resume', null, 0,
+              'no progress for ' + Math.round((Date.now() - (job.updatedAt || 0)) / 1000) + ' s — resuming in the background');
+          }
+          return pendingResponse(job);
+        }
         if (job && job.status === 'error' && !stale && !wantFresh) {
           // (fresh error job — the honest verdict below)
           // v5.1 HONESTY: the exact scrubbed error + code, never a hardcoded
@@ -791,6 +956,14 @@ async function handleRequest(request, env, ctx) {
             release: humanTok.release,
           });
         } catch (e) {
+          // v5.3 (Owner Fix 8 — self-healing listings): a REAL download failure
+          // poisons this row's validation verdict, so the NEXT listing drops it
+          // instead of re-ranking a broken first entry for the whole 6 h hum:
+          // cache window (live-proven: the Shawshank 401 entry sat first for
+          // 6 h). The current player still gets its honest 502 (and the
+          // AnantPlay v5.3 fallback patch moves to the next entry).
+          await poisonSubval(env, humanTok.url, humanTok.season || 0, humanTok.episode || 0,
+            String(e && e.message ? e.message : e));
           return new Response('upstream subtitle failed: ' + String(e && e.message ? e.message : e).slice(0, 160) + '\n', {
             status: 502, headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
           });
@@ -848,8 +1021,8 @@ async function handleRequest(request, env, ctx) {
     const idSeg = slash >= 0 ? rest.slice(0, slash) : rest;
     const hasQuery = ['lang', 'title', 'fresh', 'season', 'episode', 'register', 'videoRelease', 'filename'].some((k) => url.searchParams.get(k) !== null);
     if (!hasQuery) {
-      // the AnantPlay listing (ranked human → whisper-ai → auto-translated)
-      return await listSubtitles(url, env, request, type, idSeg);
+      // the AnantPlay listing (ranked validated human → pending human → auto-translated)
+      return await listSubtitles(url, env, request, ctx, type, idSeg);
     }
     const vid = parseStremioId(idSeg);
     if (!vid) return json({ ok: false, error: 'bad id (want tt1234567 or tt1234567:1:2)', subtitles: [] }, 400);
