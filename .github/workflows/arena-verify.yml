@@ -1007,17 +1007,15 @@ jobs:
           landed=no
           for i in $(seq 1 15); do
             timeout 45 adb exec-out screencap -p > /tmp/orientation-probe.png 2>>"$LOG" || true
-            wh=$(node -e '
-              const fs = require("fs");
-              try { const b = fs.readFileSync("/tmp/orientation-probe.png");
-                if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47) { console.log(b.readUInt32BE(16) + "x" + b.readUInt32BE(20)); return; }
-              } catch (e) {}
-              console.log("unreadable");
-            ')
-            echo "orientation try $i: $wh" >> "$LOG"
-            case "$wh" in
-              *x*) w=${wh%x*}; h=${wh#*x}; if [ "$w" -gt "$h" ]; then landed=yes; break; fi;;
-            esac
+            # read the IHDR width/height straight out of the PNG with od — no
+            # interpreter in a subshell, nothing that can silently print nothing
+            wh=""
+            if [ -s /tmp/orientation-probe.png ]; then
+              wh=$(od -An -tu1 -j16 -N8 /tmp/orientation-probe.png 2>/dev/null | awk 'NF==8 {w=$1*16777216+$2*65536+$3*256+$4; h=$5*16777216+$6*65536+$7*256+$8; print w"x"h}')
+            fi
+            echo "orientation try $i: ${wh:-unreadable}" >> "$LOG"
+            w=${wh%x*}; h=${wh#*x}
+            if [ -n "$wh" ] && [ "$w" -eq "$w" ] 2>/dev/null && [ "$h" -eq "$h" ] 2>/dev/null && [ "$w" -gt "$h" ]; then landed=yes; break; fi
             sleep 2
           done
           if [ "$landed" != yes ]; then
