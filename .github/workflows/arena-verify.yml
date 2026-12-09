@@ -884,6 +884,10 @@ jobs:
           LOG=owner-ui.log
           : > "$LOG"
           guard() { echo "::error title=owner-ui::$1 :: $(tail -15 "$LOG" 2>/dev/null | tr '\n' '|' | cut -c1-1200)"; }
+          # Whatever ends this step — a guard, an unset variable, a command that
+          # returned 1 with no guard — the last lines of the log are published so
+          # the failure is never a bare "exit code 1".
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error title=owner-ui-abort::rc=$rc at line $LINENO :: $(tail -25 "$LOG" 2>/dev/null | tr "\n" "|" | cut -c1-1200)"; fi' EXIT
           set -x
           adb shell am force-stop $PKG >> "$LOG" 2>&1 || true
           adb shell am start -W -n $PKG/.Home >> "$LOG" 2>&1
@@ -996,6 +1000,7 @@ jobs:
           export PATH="$SDKROOT/platform-tools:$SDKROOT/emulator:$PATH"
           LOG=landscape.log
           : > "$LOG"
+          trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error title=landscape-abort::rc=$rc at line $LINENO :: $(tail -20 "$LOG" 2>/dev/null | tr "\n" "|" | cut -c1-1000)"; fi' EXIT
           # Chrome for Android may not be preinstalled on a google_apis image;
           # the emulator ships one with google_apis_playstore. Use the app's own
           # WebView route instead: the TEST_EXPORT build exposes .WebActivity.
