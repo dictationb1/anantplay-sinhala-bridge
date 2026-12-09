@@ -888,6 +888,11 @@ jobs:
           # returned 1 with no guard — the last lines of the log are published so
           # the failure is never a bare "exit code 1".
           step() { STEP="$1"; }
+          # `adb shell input` exits 1 for the most ordinary reasons (an unfocused
+          # window, a key the surface swallows). Under `bash -e` that killed the
+          # whole step, so device calls are allowed to fail and their RESULT is
+          # what gets asserted, never their exit code.
+          set +e
           trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "::error title=owner-ui-abort::rc=$rc while $STEP :: $(tail -25 "$LOG" 2>/dev/null | tr "\n" "|" | cut -c1-1200)"; fi' EXIT
           set -x
           adb shell am force-stop $PKG >> "$LOG" 2>&1 || true
