@@ -545,13 +545,22 @@ jobs:
             "$BT/aapt2" dump badging "$f" | head -3 | tee -a "$GITHUB_WORKSPACE/build-patched.log"
           done
           # THE PATCH-08 PROOF: the APK must ship libwarp.so for x86_64 AND keep
-          # both ARM ABIs. zlib listing is the ground truth (no aapt indirection).
-          unzip -l AnantPlay-Android-test.apk | grep 'lib/.*/libwarp.so' | tee abi-libs.txt
+          # both ARM ABIs. build.sh copies jni/<abi>/ into build/lib/<abi>/, so the
+          # zip paths are lib/<abi>/libwarp.so — matched as EXACT column-4 paths
+          # (a substring match is what hid the real listing in the first attempt).
+          unzip -Z1 AnantPlay-Android-test.apk | grep -E '^lib/[^/]+/libwarp\.so$' | sort | tee abi-libs.txt
+          echo '--- every zip entry under lib/ (debug aid) ---' | tee -a abi-libs.txt
+          unzip -Z1 AnantPlay-Android-test.apk | grep '^lib/' | sort | tee -a abi-libs.txt
+          missing=''
           for want in lib/x86_64/libwarp.so lib/arm64-v8a/libwarp.so lib/armeabi-v7a/libwarp.so; do
-            grep -q "$want" abi-libs.txt || { echo "::error title=abi-missing::$want is not in the patched APK"; exit 1; }
+            grep -qxF "$want" abi-libs.txt || missing="$missing $want"
           done
-          echo "abi=$(tr '\n' ' ' < abi-libs.txt)" >> "$GITHUB_WORKSPACE/patched-apk.sha256"
-          echo "::notice title=apk-abi-green::$(tr '\n' ' ' < abi-libs.txt | cut -c1-500)"
+          if [ -n "$missing" ]; then
+            echo "::error title=abi-missing::the patched APK is missing:$missing | entries: $(tr '\n' ' ' < abi-libs.txt | cut -c1-900)"
+            exit 1
+          fi
+          echo "abi=$(grep -E '^lib/' abi-libs.txt | tr '\n' ' ')" >> "$GITHUB_WORKSPACE/patched-apk.sha256"
+          echo "::notice title=apk-abi-green::$(grep -E '^lib/' abi-libs.txt | tr '\n' ' ' | cut -c1-500)"
           # the patched classes must actually contain the fallback method name
           unzip -p AnantPlay-Android-test.apk classes.dex > "$RUNNER_TEMP/c.dex"
           strings "$RUNNER_TEMP/c.dex" | grep -c 'addSubtitleChain' | tee -a "$GITHUB_WORKSPACE/build-patched.log"
