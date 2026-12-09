@@ -995,9 +995,21 @@ jobs:
 
           step "capturing the title page in landscape"
           # ── landscape on the app's own title page ───────────────────────────
+          # A fixed sleep is a race: the compositor can still be mid-rotation when
+          # screencap runs (one run captured 1080x2340 because of exactly that).
+          # Wait for the DEVICE to report the landscape surface instead.
           adb shell settings put system accelerometer_rotation 0 >> "$LOG" 2>&1 || true
           adb shell settings put system user_rotation 1 >> "$LOG" 2>&1 || true
-          sleep 3
+          landed=no
+          for i in $(seq 1 15); do
+            ori=$(timeout 30 adb shell dumpsys input 2>/dev/null | grep -i 'SurfaceOrientation' | head -1 | tr -d '\r')
+            echo "orientation try $i: ${ori:-<none>}" >> "$LOG"
+            case "$ori" in *1*|*3*) landed=yes; break;; esac
+            sleep 2
+          done
+          if [ "$landed" != yes ]; then
+            echo "::warning title=owner-ui::the device never reported a landscape surface orientation; capturing anyway and judging by the PNG"
+          fi
           timeout 45 adb exec-out screencap -p > title-landscape.png 2>>"$LOG" || true
           adb shell settings put system user_rotation 0 >> "$LOG" 2>&1 || true
           for f in owner-settings.png title-movie.png title-series.png title-landscape.png; do
