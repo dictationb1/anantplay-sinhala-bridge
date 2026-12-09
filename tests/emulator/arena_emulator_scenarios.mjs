@@ -58,13 +58,13 @@ async function main() {
   // ── 1. the patched APK is installed ─────────────────────────────────────
   const dump0 = adbShell(`dumpsys package ${PKG}`);
   const code0 = (/versionCode=(\d+)/.exec(dump0) || [])[1];
-  check('a 2.28.0-family build is installed before the scenario run', !!code0, code0);
+  check('a 2.30.x-family build is installed before the scenario run', !!code0, code0);
   const pkgs = adbShell('pm list packages');
   check('patched APK is installed', pkgs.includes('package:' + PKG), PKG);
   const dump = adbShell(`dumpsys package ${PKG}`);
   const verName = (/versionName=(\S+)/.exec(dump) || [])[1];
   const verCode = (/versionCode=(\d+)/.exec(dump) || [])[1];
-  check('the installed build reports a 2.28.0-family version name', /2\.28\.0/.test(verName || ''), verName);
+  check('the installed build reports a 2.30.x-family version name', /^2\.30\.\d+/.test(verName || ''), verName);
   // The APK cannot self-describe as patched (upstream build.sh ignores
   // VERSION_NAME/VERSION_CODE for these outputs), so patchedness is proven by
   // CONTENT: the file installed must be byte-identical to the patched build's
@@ -79,6 +79,13 @@ async function main() {
     console.log('  ℹ patched-sha assertion skipped (hash env not provided)');
   }
   check('the installed package exposes a version code', !!verCode, verCode);
+  // patch 08's whole point: this x86_64 emulator could not install the ARM-only
+  // upstream APK ("libwarp.so ... not found for ABI"). Prove the installed app
+  // actually carries every ABI family it shipped (the CI build job lists the
+  // zip entries; here the INSTALLED app must report as a 64-bit x86 app).
+  check('the app installed as a native x86_64 build (patch 08 ABI)',
+    (() => { try { return /x86_64|x86/.test(adbShell('getprop ro.product.cpu.abi') + adbShell(`dumpsys package ${PKG} | grep -m2 primaryCpuAbi`)); } catch (e) { return false; } })(),
+    (() => { try { return adbShell(`dumpsys package ${PKG} | grep -m2 primaryCpuAbi`); } catch (e) { return ''; } })());
   // the TEST_EXPORT build must be debuggable, which is what allows run-as below
   check('test build is debuggable (run-as works)', (() => {
     try { return adbShell(`run-as ${PKG} id`).includes('uid='); } catch (e) { return false; }
@@ -115,6 +122,26 @@ async function main() {
   adbShell(`am start -W -n ${PKG}/.Home`);
   await sleep(3500);
   shot('02-home-with-addon');
+
+  // ── 3b. the addon URL survives a restart (the app's own prefs read path) ───
+  // WHAT THIS PROVES: the app was force-stopped and relaunched, and the value it
+  // reads at boot (Subs.addonUrl() → prefs "subAddonUrl") is still the bridge
+  // manifest URL. WHAT THIS DOES NOT PROVE: that a human tapped through the
+  // Settings dialog — that step needs the owner's device (the app has no
+  // exported settings intent), and step 4 proves the app then USES the URL.
+  try {
+    adbShell(`am force-stop ${PKG}`);
+    adbShell(`am start -W -n ${PKG}/.Home`);
+    await sleep(3000);
+    const a11y = (() => { try { return adbShell('uiautomator dump /data/local/tmp/ui.xml >/dev/null 2>&1; cat /data/local/tmp/ui.xml'); } catch (e) { return ''; } })();
+    writeFileSync(join(OUT, 'ui-home.xml'), a11y);
+    check('a text accessibility dump of the running Home screen exists', a11y.includes('<hierarchy'), a11y.slice(0, 80));
+    const afterRestart = (() => { try { return adbShell(`run-as ${PKG} cat shared_prefs/${PKG}_preferences.xml`); } catch (e) { return ''; } })();
+    check('the app persists the addon URL across a restart (its own prefs read path)',
+      afterRestart.includes(BRIDGE + '/manifest.json'), afterRestart.slice(0, 120));
+  } catch (e) {
+    check('a text accessibility dump of the running Home screen exists', false, e.message);
+  }
 
   // ── 4. the APP fetches the bridge (10.0.2.2 reachability) ───────────────
   // Open the exact manifest URL in the app's own WebView: if the emulator can

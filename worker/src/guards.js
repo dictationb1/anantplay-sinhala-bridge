@@ -47,6 +47,12 @@ const DEFAULT_LIMITS = {
   // v5.2.1 (Muse Blocker H): the previously-unguarded work entry points
   search: 60,      // /api/search (it fans out to the whole source fleet)
   humantoken: 120, // /sub/<human-token> upstream fetches (token-farm magnet)
+  // v5.3 (Owner Fix 1): the listing-time human-row validation pass — a real
+  // download per unvalidated top row. Cache hits (a 24 h ok / 2 h bad verdict
+  // already in KV) never reach the bucket: only the first listing after
+  // expiry pays. A household binge never hits it; a token farm must not turn
+  // the listing into a download proxy.
+  validate: 120,
 };
 
 const ENV_NAMES = {
@@ -59,6 +65,7 @@ const ENV_NAMES = {
   jobstart: 'RATE_JOBSTART_PER_HOUR',
   search: 'RATE_SEARCH_PER_HOUR',
   humantoken: 'RATE_HUMANTOKEN_PER_HOUR',
+  validate: 'RATE_VALIDATE_PER_HOUR',
 };
 
 function limitOf(env, bucket) {

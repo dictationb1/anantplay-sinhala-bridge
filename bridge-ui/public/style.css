@@ -60,6 +60,13 @@ textarea#tsOut:focus { outline: 2px solid var(--acc); border-color: transparent;
   dl.kv dt { margin-top: 8px; }
   body { padding: 12px; }
   header h1 { font-size: 20px; }
+  /* v5.3: a <input type=file> paints its native button + filename at its own
+     min-content width, so on a 390 px phone the Whisper tab's pickers ran
+     12 px past the viewport (measured 402 > 390 — real horizontal scroll).
+     Bound every control to the row and let the file inputs shrink. */
+  .row { min-width: 0; }
+  .row > * { max-width: 100%; min-width: 0; }
+  input[type="file"] { flex: 1 1 100%; width: 100%; min-width: 0; }
 }
 
 /* v5.1 — Tab 4: the Live Auto-Translate End-to-End test */

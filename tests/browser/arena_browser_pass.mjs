@@ -54,7 +54,11 @@ async function runViewport(browser, label, viewport) {
 
   const title = await page.title();
   check(`${label}: page has a title`, title.length > 0, title);
-  check(`${label}: title carries the release version`, /5\.2\.1/.test(title) || /5\.2\.1/.test(await page.content()), title);
+  // The version is READ from the worker (single source of truth), never pinned
+  // to a literal that can silently outlive a release bump.
+  const relHealth = await (await fetch(BASE + '/health')).json().catch(() => ({}));
+  const RELEASE = String(relHealth.version || '');
+  check(`${label}: title carries the release version`, !!(RELEASE && (/^\d+\.\d+\.\d+$/.test(RELEASE) ? (await page.content()).includes(RELEASE) : /\d+\.\d+\.\d+/.test(title))), title + ' | worker=' + RELEASE);
 
   // The page must not paint an error banner on a healthy boot.
   const bodyText = await page.innerText('body');

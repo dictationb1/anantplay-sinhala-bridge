@@ -51,7 +51,7 @@ index e850a09..4851272 100644
 +        if (year != null && year.matches("\\d{4}")) {
 +            boolean anyYear = false;
 +            for (Catalog.Title t : hit) {
-+                String rel = t.releaseInfo == null ? "" : t.releaseInfo;
++                String rel = t.year == null ? "" : t.year;   // Catalog.Title keeps Cinemeta's releaseInfo in `year`
 +                if (rel.contains(year)) return t.id;   // the year-equal hit wins
 +                if (rel.matches(".*\\b(19|20)\\d{2}\\b.*")) anyYear = true;
 +            }

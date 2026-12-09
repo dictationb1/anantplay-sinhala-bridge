@@ -1,10 +1,126 @@
 # Changelog — AnantPlay Sinhala/Tamil Subtitle Bridge
 
-Version truth (v5.2.1): this file, `package.json`, `README.md` and `wrangler.toml`
+Version truth (v5.3.0): this file, `package.json`, `README.md` and `wrangler.toml`
 all carry the **same** version. Earlier releases drifted (README/docs said
 v5.1.0 or v5.2.0 inconsistently); `VERSIONING.md` defines what the numbers mean.
 The historical release reports under `docs/RELEASE_REPORT_*.md` describe the tree
 as it shipped at that tag and are not rewritten.
+
+## v5.3.0 (the playback-failure overhaul) — 2026-12-09
+
+Built from a live zero-trust reproduction of the owner's 2026-12-09 report
+(Android 13 x86_64 emulator, AnantPlay x86_64 test build, Auto subtitles =
+Sinhala): title pages work, the addon is accepted, but Sinhala subtitles fail
+during playback. Every problem below was reproduced against the live v5.2.1
+worker BEFORE the fix (evidence: the before/after table in the fix pack), and
+the after-table is a local `wrangler dev` / hermetic-lab run plus read-only
+live checks. NOT deployed to production by this change.
+
+- **The OpenSubtitles legacy download 401 (the 502 first entry).** Every
+  `dl.opensubtitles.org` link 302s to a same-site `captcha2/redirect-…` bounce
+  whose only job is to set a `PHPSESSID` cookie and point back at the
+  download; the v5.2.1 fetch followed the redirect WITHOUT the cookie, hit the
+  bot wall (401/403) and every legacy OS download 502'd (live: Shawshank FXG,
+  all three Breaking Bad S01E01 human files). `safeFetchBytes` now performs
+  the handshake the way a browser does — captures the session cookie, retries
+  the ORIGINAL URL with it, cookie scoped to the allowlisted OS host family —
+  live-verified with curl (the 401 file downloads as a real 198 KB Sinhala
+  SRT, 1,879 cues).
+- **Broken first entries can no longer be the auto-pick (validate.js, new).**
+  The listing ranks VALIDATED-OK human rows first (really downloaded, ≥ 8
+  cues, script-verified), drops VALIDATED-BAD rows, keeps unverified rows
+  after the good ones, and a real download failure at `/sub/` time poisons
+  the row so the NEXT listing drops it (self-healing inside the 6 h search
+  cache window). Validated rows are also PRE-FETCHED under the exact token
+  the listing hands out, so the player's download is an instant cache hit.
+  Guarded by a new `validate` cost bucket (120/h, cache hits are free).
+- **Wrong episode files inside episode listings.** The OpenSubtitles legacy
+  API — queried episode-scoped — still answers foreign-episode files
+  (live-proven: `Breaking_Bad_S01E01_Pilot_…` inside the S01E02 results).
+  v5.2.1 stamped every API row `episodeGate: 'exact'` on API trust alone.
+  v5.3 decides the gate from the row's OWN name evidence: a release name that
+  contradicts the requested S/E → the row NEVER exists; a name that proves it
+  → 'exact'; no episode evidence (a season pack) → 'unproven' (omitted from
+  episode listings; the episode-exact auto entry serves instead). Applies to
+  every API source (OpenSubtitles, Stremio addon, TheSubtitleDB, SubDL,
+  Subsource) and to cached listings via the HUM_SCHEMA v52 → v53 bump.
+- **Unknown ids no longer offer subtitles.** A listing resolves the Cinemeta
+  meta first (following the v3 → cinemeta-live redirect, distinguishing
+  unknown from unreachable — a Cinemeta outage never empties real titles) and
+  answers an EMPTY listing for ids Cinemeta does not know. TheSubtitleDB's
+  garbage rows for unknown ids (an empty `title.name` — live: a "Rich Man
+  Poor Woman" file answered for tt9999999) are rejected, and its title.name
+  must match the requested title (strictNameMatch — no subtitle for a
+  different movie with a similar name).
+- **Translation readiness (202-forever is gone).** (a) The auto job STARTS AT
+  LISTING TIME (background, guarded) instead of at the player's first poll;
+  (b) a stalled translating job (no progress for 2.5 min) is RESUMED from the
+  `/sub/` poll path too — the v5.2.1 resume only lived in a code path the
+  player never calls (live: the Dune Part Two job sat at 2/3 for 10+ minutes
+  while every poll answered 202); (c) a job translating longer than
+  TRANSLATE_DEADLINE_MS (10 min) fails HONESTLY (provider-failed, 60 s TTL)
+  so the player can fall back instead of 202-ing forever.
+- **Honest no-source listings.** When the whole fleet AND the fast pivot
+  probes (the same probes the lazy job uses) are empty, fresh no-source
+  verdicts are recorded at listing time and the auto entries are hidden: a
+  title with no subtitle source anywhere answers EMPTY (live: tt0000001/
+  Carmencita 1894 got auto entries that could never finish).
+- **Duplicate releases deduped across spellings.** The release fingerprint is
+  normalized (lowercase, any container suffix stripped, dots/underscores
+  folded) — "FXG", "FXG.srt" and "FXG.avi" are ONE row (live: Shawshank
+  listed the same FXG file twice, the dead twin above the working one).
+- **Troubleshoot log (Tab 4) now shows the download-validation table** —
+  which listed human rows really download (ok/bad + reason/pending) — plus
+  the existing identity trace, jobs and verdict.
+- **Schema/version bumps (cache invalidation):** release 5.2.1 → 5.3.0,
+  SCHEMA_VER 52 → 53 (every stored job record re-validates; pre-bump records
+  auto-heal), TOKEN_SCHEMA v52 → v53 (old tokens read as expired → fresh URLs
+  for corrected content), HUM_SCHEMA v52 → v53 (pre-bump cached searches are
+  bypassed, never served). A ≤ 5-minute window after deploy may 404 old tokens
+  held in a client's browser cache — the player re-lists on the next playback
+  and gets fresh URLs. Guard buckets: new `validate` bucket documented in
+  guards.js.
+- **Not fixed here (app-side, delivered as `pr-patch/` files):** the player's
+  no-fallback auto-pick (`found.get(0)` + RetryLater-only retries + an
+  IOException ends the video's subtitles) — upstream AnantPlay patch
+  `07-subtitle-fallback.patch`; and the ARM-only warp helper — upstream patch
+  `08-warp-x86-64.patch`. Both are in the fix evidence pack with apply
+  instructions; the owner applies them to AnantPlay/android.
+
+### v5.3.0 acceptance build (Arena zero-trust verification) — 2026-12-09
+
+The candidate fix pack was verified, not trusted, before anything was merged.
+This is what the verification itself changed:
+
+- **Stale version gates removed.** The pack shipped with CI-breaking pins:
+  `lab/verify_worker_v5_e2e.mjs` asserted `version === '5.2.1'` in three
+  places (the lab therefore FAILED 3/52 on its own 5.3.0 tree),
+  `tests/browser/http_contract.mjs` pinned 5.2.1 in three places,
+  `tests/local_server_test.py` pinned 5.2.1 in two places, the browser pass's
+  title check and `bridge-ui/public/index.html` still said v5.2.1. Every one
+  now reads the release version from the artifact it tests (the worker's
+  `/health`, the server's `PIPELINE_VERSION`, the page content) so a bump
+  cannot leave a literal behind.
+- **The 30-title evidence is the LOCKED list, and both halves use it.**
+  The pack's evidence used a different 30 (Matrix/Forrest Gump/Gladiator/Lion
+  King/Office/One Punch Man) than the acceptance list; `lab/acceptance-titles.mjs`
+  is now the single list, `lab/verify_live_batch30.mjs` measures production
+  (BEFORE, read-only) and `lab/verify_owner_report_v53.mjs` runs the SAME list
+  through the fixed worker (AFTER). The AFTER check now also requires real
+  cues and forbids the owner's named junk rows (Papanasam, S01E03-in-E01,
+  the S01E01 Pilot inside E02, the Romanian "sin" file) from being first.
+- **The acceptance lab is a hard CI gate** (it was only syntax-checked before),
+  alongside the live BEFORE batch, live production contract checks, a
+  full-page screenshot audit that measures each capture in-page (blank/flat/
+  clipped/tofu all fail), the APK native-ABI proof (arm64-v8a, armeabi-v7a and
+  x86_64 `libwarp.so` listed from the built APK), and the emulator landscape
+  round-trip.
+- **Evidence survives a blocked network.** Every job re-emits its measured
+  results as check-run annotations (`::notice`/`::error`) because the blob host
+  that serves Actions artifacts is unreachable from this repository's
+  automation — a green badge alone is not accepted.
+- **`local-server/__pycache__` is gone and cannot come back**: it was shipped
+  inside the fix pack; the tree ignores it and CI checks `git ls-files`.
 
 ## v5.2.1 (verification follow-up) — 2026-12-07
 

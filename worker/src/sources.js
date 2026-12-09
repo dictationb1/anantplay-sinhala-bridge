@@ -40,7 +40,7 @@ import {
 import { LANGUAGES, langOf } from './languages.js';
 import { recordEvent } from './ring.js';
 import {
-  strongTitleMatch, episodeGateOf, looksForcedOrHi, fpsEvidenceOf,
+  strongTitleMatch, strictNameMatch, episodeGateOf, looksForcedOrHi, fpsEvidenceOf,
 } from './identity.js';
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -438,8 +438,13 @@ function tsdbCode(osCode) {
   return c.length === 2 ? c : '';
 }
 
-/** SubOs.java:103-126 — by-imdb lookup, machine-made (ai) results kept, last. */
-export async function theSubtitleDbSearch(env, imdb, season, episode, osCode) {
+/** SubOs.java:103-126 — by-imdb lookup, machine-made (ai) results kept, last.
+ *  v5.3 (Owner Fix 4): TSDB answers GARBAGE rows for ids it does not know
+ *  (live-proven: tt9999999 answered a "Rich Man Poor Woman" file under an
+ *  EMPTY title.name). Rows are only admitted when TSDB itself names the
+ *  title, and that name must be the requested title (strictNameMatch — no
+ *  subtitle for a different movie with a similar name). */
+export async function theSubtitleDbSearch(env, imdb, season, episode, osCode, title, year) {
   const code = tsdbCode(osCode);
   if (!/^tt\d{4,10}$/.test(String(imdb || '')) || !code) return [];
   const url = siteBaseOf(env, 'TSDB_BASE', 'https://api.thesubtitledb.org') + '/v1/by-imdb/' + imdb
@@ -451,6 +456,26 @@ export async function theSubtitleDbSearch(env, imdb, season, episode, osCode) {
   if (!res.ok) return [];
   let j = null;
   try { j = JSON.parse(await readPageText(res)); } catch (e) { j = null; }
+  // v5.3 (Owner Fix 4): when TSDB's answer carries a title object, it must be
+  // NAMED and it must be the requested title. TSDB answers GARBAGE rows for
+  // ids it does not know, under an EMPTY title.name (live-proven: tt9999999
+  // answered a "Rich Man Poor Woman" file). A response with no title object
+  // at all is treated permissively (defence in depth only, never a rejection
+  // of good rows on a shape change upstream).
+  if (j && j.title) {
+    const tName = String(j.title.name || '').trim();
+    if (!tName) {
+      noteTrace(env, 'thesubtitledb', 'reject', 'answer carries an empty title.name — an id TSDB does not know (garbage rows)');
+      return [];
+    }
+    if (title) {
+      const m = strictNameMatch(tName, title, year);
+      if (!m.ok) {
+        noteTrace(env, 'thesubtitledb', 'reject', 'title.name "' + tName.slice(0, 60) + '" is not the requested title: ' + m.reason);
+        return [];
+      }
+    }
+  }
   const items = j && j.subtitles && Array.isArray(j.subtitles.items) ? j.subtitles.items : [];
   const out = [];
   for (const o of items) {
@@ -468,9 +493,11 @@ export async function theSubtitleDbSearch(env, imdb, season, episode, osCode) {
       provider: 'thesubtitledb', id: 'tsdb:' + dl.slice(-48), url: dl, lang: String(osCode).toLowerCase(),
       release, fileName: release + (fmt === 'srt' ? '.srt' : '.' + fmt),
       ai, downloads: 0, hearingImpaired: !!(o && o.hearing_impaired), tier: ai ? 2 : 1,
-      // v5.2 stamps: API scoped by imdb; episode-exact only when the query
-      // actually carried the episode filter (season-scoped queries are unproven)
-      identity: 'imdb-exact', episodeGate: season > 0 ? (episode > 0 ? 'exact' : 'unproven') : undefined,
+      // v5.3 (Owner Fix 3): 'exact' is decided by the FILE NAME's episode
+      // evidence (the central stamp below), never by API trust alone — the
+      // upstream API scoping was proven to answer an S01E01-named file for
+      // an S01E02 query (Breaking Bad, live 2026-12-09).
+      identity: 'imdb-exact',
       forced: looksForcedOrHi(release), fps: fpsEvidenceOf(release),
     });
   }
@@ -541,8 +568,9 @@ export async function subsourceSearch(env, imdb, season, episode, osCode, apiKey
       lang: String(osCode).toLowerCase(), release: release || 'Subsource ' + o.subtitleId,
       fileName: (release || 'Subsource ' + o.subtitleId).replace(/\.srt$/, '') + '.srt',
       ai: false, downloads: Math.max(0, Number(o.downloads || 0)), hearingImpaired: !!o.hearingImpaired, tier: 1,
-      // v5.2 stamps: imdb-scoped; episode-exact only when the release filter above ran
-      identity: 'imdb-exact', episodeGate: season > 0 ? (episode > 0 ? 'exact' : 'unproven') : undefined,
+      // v5.3 (Owner Fix 3): same rule as every API source — the file name
+      // decides 'exact', the central stamp enforces it.
+      identity: 'imdb-exact',
       forced: looksForcedOrHi(release), fps: fpsEvidenceOf(release),
     });
   }
@@ -634,7 +662,7 @@ export async function searchHumanSubs(env, q) {
   }
   // TheSubtitleDB: one call per language
   for (const os of want) {
-    legs.push(['thesubtitledb', () => theSubtitleDbSearch(env, imdb, season, episode, os)]);
+    legs.push(['thesubtitledb', () => theSubtitleDbSearch(env, imdb, season, episode, os, title, year)]);
   }
   // SubDL / Subsource: the viewer's own key, one call per language
   if (!fastOnly && subdlKey) {
@@ -682,24 +710,49 @@ export async function searchHumanSubs(env, q) {
   // v5.2: central stamps for the API-scoped sources (their searches run by
   // imdb id — identity is exact by construction; the episode gate depends on
   // whether the API query actually filtered the episode)
+  // v5.3 (Owner Fix 3 — LIVE-PROVEN 2026-12-09): API trust NO LONGER decides
+  // the episode gate. The OpenSubtitles legacy API, queried episode-scoped for
+  // Breaking Bad S01E02, answered a file named "Breaking_Bad_S01E01_Pilot_…"
+  // — the pre-v5.3 stamp marked it 'exact' and the wrong-episode file was
+  // listed (and ranked) inside the S01E02 results. Now EVERY API row's gate
+  // is decided by the row's OWN name evidence:
+  //   · a name that contradicts the requested S/E → the row is DROPPED;
+  //   · a name that proves the requested S/E → 'exact';
+  //   · a name with no episode evidence (a season pack / a bare movie name)
+  //     → 'unproven' (excluded from episode listings by the caller; the
+  //       episode-exact auto-translated entry serves instead).
   const episodeScoped = season > 0 && episode > 0;
   const apiSources = new Set(['opensubtitles', 'stremio-opensubtitles', 'thesubtitledb', 'subdl', 'subsource']);
   for (const os of want) {
+    const kept = [];
     for (const row of byLang[os]) {
-      if (apiSources.has(row.provider) && !row.identity) {
-        row.identity = 'imdb-exact';
-        if (!row.episodeGate) row.episodeGate = season === 0 ? undefined : (episodeScoped ? 'exact' : 'unproven');
-        if (row.forced === undefined) row.forced = looksForcedOrHi(row.release || row.fileName || '');
-        if (row.fps === undefined) row.fps = fpsEvidenceOf(row.release || row.fileName || '');
+      if (!apiSources.has(row.provider)) { kept.push(row); continue; }
+      if (!row.identity) row.identity = 'imdb-exact';
+      if (row.forced === undefined) row.forced = looksForcedOrHi(row.release || row.fileName || '');
+      if (row.fps === undefined) row.fps = fpsEvidenceOf(row.release || row.fileName || '');
+      if (season === 0) {
+        row.episodeGate = undefined;
+      } else {
+        const gate = episodeGateOf([String(row.release || ''), String(row.fileName || '')], season, episode);
+        if (episodeScoped && gate === 'mismatch') {
+          noteTrace(env, row.provider, 'reject', 'release name contradicts S' + season + 'E' + episode
+            + ': "' + String(row.release || row.fileName || '').slice(0, 60) + '"');
+          recordEvent('source', row.provider, 'episode-reject', null, 0,
+            'release name contradicts S' + season + 'E' + episode + ': ' + String(row.release || row.fileName || '').slice(0, 60));
+          continue;   // a wrong-episode row NEVER exists
+        }
+        row.episodeGate = gate === 'exact' ? 'exact' : 'unproven';
       }
+      kept.push(row);
     }
+    byLang[os] = kept;
     byLang[os] = dedupeAndRank(byLang[os], { type, season, episode });
   }
   return { byLang, failed };
 }
 
 /**
- * Dedupe (URL + release) and rank with the v5.2 IDENTITY DISCIPLINE:
+ * Dedupe (URL + normalized release) and rank with the v5.2 IDENTITY DISCIPLINE:
  *   1. episode-proven rows beat episode-unproven rows (episode requests only);
  *   2. identity-exact rows (imdb / imdb-exact) beat title+year fallbacks;
  *   3. Lankan human (tier 0) → global human (tier 1) → ai (tier 2);
@@ -709,6 +762,14 @@ export async function searchHumanSubs(env, q) {
  * entirely, and a Lankan row carrying NO identity stamp (a pre-v5.2 cached
  * artifact or a future adapter bug) is dropped entirely — junk must vanish so
  * the correct English-translation fallback can happen, never outrank truth.
+ * v5.3 (Owner Fix 8): the release dedupe key is NORMALIZED — lowercase, ANY
+ * trailing container extension stripped (.srt/.ass/.ssa/.vtt/.zip/.avi/.mkv/
+ * .mp4/.mpg/.rar/.sub), dots and underscores folded to spaces. The v5.2 key
+ * only stripped four subtitle extensions, so the SAME release arriving as
+ * "Release-GRP" and "Release-GRP.avi" stayed as two rows and AnantPlay's
+ * auto-pick could land on the broken twin (live-proven on Shawshank: the
+ * FXG file listed TWICE — a dead dl.opensubtitles.org twin above a working
+ * TheSubtitleDB twin).
  * opts: { type, season, episode } — omit for the plain dedupe+sort behaviour.
  */
 export function dedupeAndRank(rows, opts) {
@@ -740,13 +801,24 @@ export function dedupeAndRank(rows, opts) {
   const out = [];
   for (const r of eligible) {
     if (seenUrl.has(r.url)) continue;
-    const rel = String(r.release || r.fileName || '').toLowerCase().replace(/\.(srt|ass|ssa|vtt|zip)$/, '');
+    const rel = releaseKeyOf(r);
     if (rel && seenRelease.has(rel)) continue;
     seenUrl.add(r.url);
     if (rel) seenRelease.add(rel);
     out.push(r);
   }
   return out;
+}
+
+/** v5.3: the NORMALIZED release fingerprint — same release, same key, whatever
+ *  container suffix or dot/underscore spelling it arrived with. */
+function releaseKeyOf(r) {
+  return String(r.release || r.fileName || '')
+    .toLowerCase()
+    .replace(/\.(srt|ass|ssa|vtt|zip|avi|mkv|mp4|mpg|mpeg|rar|sub)(?:[?#].*)?$/, '')
+    .replace(/[._]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 // ── the 6 h per-title human-search cache (hum:<type>:<imdb>:<s>:<e>) ─────────
@@ -768,8 +840,12 @@ function kvGetLocal(env, key) {
 const HUM_TTL_S = 6 * 3600;
 /** v5.2: the search-result schema version baked into the hum: cache key — the
  *  v5.2 identity stamps changed what a row IS, so every pre-v5.2 cached search
- *  (which may contain un-gated wrong-identity rows) is bypassed, never served. */
-const HUM_SCHEMA = 'v52';
+ *  (which may contain un-gated wrong-identity rows) is bypassed, never served.
+ *  v5.3 (Owner Fix 8): bumped v52 → v53 — the v5.3 episode gate is decided by
+ *  filename evidence (not API trust) and rows now carry validation state, so
+ *  a pre-v5.3 cached listing (which may rank a broken first entry or carry a
+ *  wrong-episode row stamped 'exact') can never poison the fixed version. */
+const HUM_SCHEMA = 'v53';
 
 /** Search with the per-title KV cache (a repeat view costs ZERO subrequests). */
 export async function searchHumanSubsCached(env, q, kvGet, kvPut) {

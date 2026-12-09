@@ -66,10 +66,10 @@ test('A: jobIsStale covers EVERY status (the Muse cache fix)', () => {
   check('A: old-schema DONE job is stale', jobIsStale({ status: 'done', schemaVer: 51, updatedAt: now }));
   check('A: old-schema TRANSLATING job is stale', jobIsStale({ status: 'translating', schemaVer: 51, updatedAt: now - 999999 }));
   check('A: schema-less job is stale', jobIsStale({ status: 'done', updatedAt: now }));
-  check('A: current done job is NOT stale', !jobIsStale({ status: 'done', schemaVer: 52, updatedAt: now }));
-  check('A: current translating job is NOT stale', !jobIsStale({ status: 'translating', schemaVer: 52, updatedAt: now }));
-  check('A: fresh no-source is authoritative (not stale)', !jobIsStale({ status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: now }));
-  check('A: 16-min-old no-source IS stale', jobIsStale({ status: 'error', errorCode: 'no-source', schemaVer: 52, updatedAt: now - 16 * 60 * 1000 }));
+  check('A: current done job is NOT stale', !jobIsStale({ status: 'done', schemaVer: 53, updatedAt: now }));
+  check('A: current translating job is NOT stale', !jobIsStale({ status: 'translating', schemaVer: 53, updatedAt: now }));
+  check('A: fresh no-source is authoritative (not stale)', !jobIsStale({ status: 'error', errorCode: 'no-source', schemaVer: 53, updatedAt: now }));
+  check('A: 16-min-old no-source IS stale', jobIsStale({ status: 'error', errorCode: 'no-source', schemaVer: 53, updatedAt: now - 16 * 60 * 1000 }));
 });
 
 test('A: an old-schema done job is NOT served — deleted + lazily re-run', async () => {
@@ -344,7 +344,7 @@ test('E: strict timing plausibility (an implausible file never publishes)', () =
 
 test('F: troubleshootMarkdown scrubs every dynamic string (the F1 leak)', () => {
   const report = {
-    ok: true, generatedAt: 'now', bridge: { version: 5.2, schemaVer: 52, tokenSchema: 'v52' },
+    ok: true, generatedAt: 'now', bridge: { version: 5.3, schemaVer: 53, tokenSchema: 'v53' },
     identity: { type: 'movie', imdb: 'tt0083658', season: 0, episode: 0 },
     metadata: { resolved: false },
     search: {
@@ -375,7 +375,7 @@ test('F: the integrity verdict runs BEFORE any app-side verdict', () => {
       si: {
         exists: true, status: 'done', lang: 'si', quality: 'base-nmt',
         integrity: { emptyRetried: 2, lineJoins: 0 },
-        artifact: { tokenSchema: 'v52', cues: 10, lastCueSec: 100 },
+        artifact: { tokenSchema: 'v53', cues: 10, lastCueSec: 100 },
       },
       ta: { exists: false },
     },
@@ -384,7 +384,7 @@ test('F: the integrity verdict runs BEFORE any app-side verdict', () => {
   check('F: integrity findings → layer "translation", never "app-side"', v.layer === 'translation', JSON.stringify(v));
   const healthy = {
     jobs: {
-      si: { exists: true, status: 'done', lang: 'si', quality: 'human', artifact: { tokenSchema: 'v52 gen=abc', cues: 10, lastCueSec: 100 } },
+      si: { exists: true, status: 'done', lang: 'si', quality: 'human', artifact: { tokenSchema: 'v53 gen=abc', cues: 10, lastCueSec: 100 } },
       ta: { exists: false },
     },
   };

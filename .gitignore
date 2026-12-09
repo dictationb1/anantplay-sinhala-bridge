@@ -34,3 +34,4 @@ wrangler.lab.toml
 # sandboxed Chromium needs (they are environment, not product artifacts)
 artifacts/
 .chromium-libs/
+evidence-v53/

@@ -109,11 +109,13 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
     loadable, secret-free, minimal-permission and complete (build + browser +
     emulator), otherwise the emulator/APK proof silently disappears."""
 
-    def test_10_yaml_loads_with_all_four_jobs(self):
+    def test_10_yaml_loads_with_all_five_jobs(self):
         import yaml
         doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
         self.assertIsInstance(doc, dict)
-        for job in ("bridge-tests", "browser", "android-build", "android-emulator"):
+        # v5.3 adds the live-batch job: the SAME locked 30 titles measured
+        # against production (BEFORE) before the fixed worker serves them (AFTER).
+        for job in ("bridge-tests", "live-batch", "browser", "android-build", "android-emulator"):
             self.assertIn(job, doc["jobs"], job)
 
     def test_11_every_job_has_a_timeout(self):
@@ -142,6 +144,8 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         on = doc.get(True) or doc.get("on")
         for trigger in ("push", "pull_request", "workflow_dispatch"):
             self.assertIn(trigger, on, trigger)
+        for trigger in ():
+            self.assertIn(trigger, on, trigger)
 
     def test_14_emulator_job_installs_the_patched_apk(self):
         text = ARENA.read_text(encoding="utf-8")
@@ -153,12 +157,17 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         self.assertIn("AnantPlay-Android-test.apk", text)
         self.assertIn("tests/emulator/arena_emulator_scenarios.mjs", text)
 
-    def test_15_build_job_applies_all_six_patches(self):
+    def test_15_build_job_applies_all_eight_patches(self):
         text = ARENA.read_text(encoding="utf-8")
         self.assertIn('for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch', text)
         # both an unpatched and a patched build must happen (the pair is the proof)
         self.assertIn("Build UNPATCHED APK", text)
         self.assertIn("Build PATCHED APK", text)
+        # patch 07 (player fallback) and patch 08 (x86_64 warp) must be PROVEN:
+        # applied to the source tree AND shipped in the APK's native libs.
+        self.assertIn("addSubtitleChain", text)
+        self.assertIn("lib/x86_64/libwarp.so", text)
+        self.assertIn("warp/build.sh", text)
 
     def test_16_generated_artifact_gate_present_and_no_key_literals(self):
         text = ARENA.read_text(encoding="utf-8")
@@ -187,3 +196,47 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         joined = ARENA.read_text(encoding="utf-8")
         self.assertNotIn("android-emulator-runner", joined)
         self.assertIn("emulator-scenarios.log", ARENA.read_text(encoding="utf-8"))
+
+    def test_18_after_acceptance_lab_is_a_hard_gate(self):
+        """The v5.3 owner-report lab must RUN in CI and FAIL the job; the old
+        workflow only syntax-checked the labs, so a 3-assertion regression like
+        the 5.2.1 pin could ship green."""
+        text = ARENA.read_text(encoding="utf-8")
+        self.assertIn("lab/verify_owner_report_v53.mjs", text)
+        # it must be executed (not merely node --check'd) and its failures must
+        # be re-emitted as an annotation before the step exits non-zero
+        self.assertIn("after-acceptance", text.lower())
+        self.assertNotIn("node --check lab/verify_owner_report_v53.mjs 2>&1 | tail", text)
+
+    def test_19_live_before_batch_uses_the_locked_title_list(self):
+        text = ARENA.read_text(encoding="utf-8")
+        self.assertIn("lab/verify_live_batch30.mjs", text)
+        self.assertIn("tests/browser/live_production.mjs", text)
+        lab = (ROOT / "lab" / "verify_live_batch30.mjs").read_text(encoding="utf-8")
+        self.assertIn("acceptance-titles.mjs", lab)
+        titles = (ROOT / "lab" / "acceptance-titles.mjs").read_text(encoding="utf-8")
+        # the locked list: 15 movies + 10 series + 5 anime, same ids both halves
+        for imdb in ("tt0111161", "tt15239678", "tt1630029", "tt10366206", "tt9362722",
+                     "tt7286456", "tt3581920", "tt6468322", "tt10919420", "tt9335498"):
+            self.assertIn(imdb, titles, imdb)
+        self.assertIn("ACCEPT_MOVIES", titles)
+        self.assertIn("PROD_ORIGIN", titles)
+
+    def test_20_every_job_publishes_its_evidence_as_annotations(self):
+        """Artifact blobs are unreachable from the repository's automation, so a
+        green badge is not evidence: every job must re-emit a ::notice carrying
+        its measured result."""
+        text = ARENA.read_text(encoding="utf-8")
+        for marker in ("::notice title=node-suite-green", "::notice title=after-acceptance-green",
+                       "::notice title=live-before-summary", "::notice title=browser-pass",
+                       "::notice title=screenshot-audit", "::notice title=apk-abi-green",
+                       "::notice title=emulator-summary"):
+            self.assertIn(marker, text, marker)
+        # and nothing may DEPLOY: every wrangler deploy invocation must be a dry
+        # run, and no publish/versions-upload/API-token path may appear at all.
+        for line in text.splitlines():
+            if re.search(r"wrangler\s+(deploy|publish|versions\s+upload)\b", line) and not line.lstrip().startswith("#"):
+                self.assertIn("--dry-run", line, line)
+        lowered = text.lower()
+        for forbidden in ("cloudflare_api_token", "cf_api_token"):
+            self.assertNotIn(forbidden, lowered, forbidden)

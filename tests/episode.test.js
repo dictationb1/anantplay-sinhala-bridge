@@ -247,6 +247,9 @@ test('unzipBest: a real season-pack zip extracts the requested episode', async (
 });
 
 // ── §5 the ?season/?episode query override fix ──────────────────────────────
+// v5.3: the English pivot base now carries the REQUESTED episode in its release
+// name — under the filename-evidence episode gate, an episode-unproven base
+// (a bare "Dark.Matters.720p") is never translated for an episode request.
 test('?season/?episode cannot override the id segment identity', async () => {
   const origFetch = globalThis.fetch;
   const kv = kvMock();
@@ -256,8 +259,11 @@ test('?season/?episode cannot override the id segment identity', async () => {
     if (u.indexOf('v3-cinemeta.strem.io') >= 0) return new Response(JSON.stringify({ meta: { name: 'Dark Matters' } }), { status: 200 });
     if (u.indexOf('rest.opensubtitles.org') >= 0) {
       if (/sublanguageid-eng/.test(u)) {
+        // answer with the episode THE REQUEST ASKED FOR (the URL carries it)
+        const m = /season-(\d+)\/episode-(\d+)/.exec(u);
+        const s = m ? m[1] : '1', e = m ? m[2] : '2';
         return new Response(JSON.stringify([
-          { IDSubtitleFile: '1', SubDownloadLink: 'https://dl.opensubtitles.org/en/download/sub/dm-en.gz', SubLanguageID: 'eng', SubFileName: 'Dark.Matters.srt', MovieReleaseName: 'Dark.Matters.720p', SubFormat: 'srt', SubHearingImpaired: '0', SubBad: '0', SubDownloadsCnt: '10' },
+          { IDSubtitleFile: '1', SubDownloadLink: 'https://dl.opensubtitles.org/en/download/sub/dm-en.gz', SubLanguageID: 'eng', SubFileName: `Dark.Matters.S${s.padStart(2, '0')}E${e.padStart(2, '0')}.srt`, MovieReleaseName: `Dark.Matters.S${s}E${e}.720p`, SubFormat: 'srt', SubHearingImpaired: '0', SubBad: '0', SubDownloadsCnt: '10' },
         ]), { status: 200 });
       }
       return new Response(JSON.stringify([]), { status: 200 });

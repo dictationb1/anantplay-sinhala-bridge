@@ -47,6 +47,7 @@ import { PIPELINE_VERSION, SCHEMA_VER, TOKEN_SCHEMA_V, jobIsStale, getJob, langJ
 import { searchHumanSubsCached } from './sources.js';
 import { cueStats } from './timing.js';
 import { ringEvents, scrubSecrets, redactEnvSecrets, recordEvent } from './ring.js';
+import { subvalStates } from './validate.js';
 
 const ORIGIN_NOTE = 'AnantPlay v2.28.0 retries a 202 at +10 s/+25 s (~35 s budget), caches downloads per URL forever (no TTL), remembers the last subtitle pick and timing per title, and auto-picks the FIRST listing entry.';
 
@@ -224,6 +225,14 @@ async function troubleshootReport(env, request, url) {
       ai: !!e.ai,
     }));
   } catch (e) { /* preview is best-effort */ }
+  // v5.3 (Owner Fix 12): the validation states — whether each listed human row
+  // actually downloads (ok / bad + reason / pending). This is the FIRST thing
+  // to look at when "the first Sinhala entry failed": a bad state here is the
+  // bridge having proven the entry broken (it is dropped from live listings).
+  let validation = null;
+  try {
+    validation = await subvalStates(env, fleet.byLang, { season, episode });
+  } catch (e) { /* validation is best-effort */ }
 
   // v5.2.1 (Muse F): PER-TITLE events — the global ring is filtered to events
   // that actually reference this identity; nothing from other titles leaks in
@@ -263,6 +272,7 @@ async function troubleshootReport(env, request, url) {
         : 'not an episode request: no episode filter applied',
     },
     listingPreview,
+    validation,
     jobs,
     recentEvents: titleEvents.map((e) => ({
       t: e.t, type: e.type, source: e.source, decision: e.decision,
@@ -312,6 +322,16 @@ function troubleshootMarkdown(r) {
     L.push('');
     L.push('## Listing preview (what AnantPlay auto-picks is entry #1)');
     r.listingPreview.forEach((e, i) => L.push((i + 1) + '. [' + S(e.lang) + '] ' + S(e.fileName) + (e.auto ? ' (auto-translated)' : '') + (e.ai ? ' (ai)' : '')));
+  }
+  if (r.validation && r.validation.length) {
+    L.push('');
+    L.push('## Download validation (v5.3 — does each listed human row really download?)');
+    L.push('| lang | source | episode | state | detail |');
+    L.push('|---|---|---|---|---|');
+    for (const v of r.validation) {
+      const st = v.validation || {};
+      L.push('| ' + S(v.lang) + ' | ' + S(v.provider) + ' | ' + S(v.episodeGate || '-') + ' | ' + S(st.state || 'pending') + ' | ' + S(st.state === 'ok' ? ((st.cues || 0) + ' cues') : (st.reason || 'not validated yet')) + ' |');
+    }
   }
   L.push('');
   L.push('## Jobs');

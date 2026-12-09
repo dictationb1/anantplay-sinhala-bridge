@@ -1,10 +1,15 @@
-# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.2.1 (ONE URL · update-proof · official-AnantPlay native)
+# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.3.0 (ONE URL · update-proof · official-AnantPlay native)
 
-> **v5.2.1** is the Muse blocking-review fix release: enforced token schema v52,
-> generation-hashed URLs, overwrite-by-default corrections, strict provider
-> protocol, year-required identity, keyless Subsource, fail-closed guards and a
-> scrubbed troubleshoot log. See [`CHANGELOG.md`](CHANGELOG.md) (semantics),
-> [`VERSIONING.md`](VERSIONING.md) (the numbers) and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
+> **v5.3.0** is the playback-failure fix release, built from a live zero-trust
+> reproduction of the owner's report: the OpenSubtitles legacy download cookie
+> handshake (every dl.opensubtitles.org link 401/502'd), listing-time download
+> validation with prefetch (a broken first entry can no longer be the auto-pick),
+> filename-evidence episode gating (the S01E01-Pilot-inside-S01E02 listing),
+> the unknown-id gate (empty answer for titles that do not exist), early-started
+> + deadline-bound translation jobs (no more 202-forever), and honest empty
+> listings for titles with no source anywhere. See [`CHANGELOG.md`](CHANGELOG.md)
+> (semantics), [`VERSIONING.md`](VERSIONING.md) (the numbers) and
+> [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 > App-side patch pack: `pr-patch/` 01–06, verified stacked on AnantPlay/android `59db90f`.
 
 **One URL. Every device. Official AnantPlay unmodified.**
