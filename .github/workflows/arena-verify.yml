@@ -436,18 +436,53 @@ jobs:
 
       - name: Apply all 8 patches (each must git-apply cleanly)
         run: |
+          set -e
           cd "$RUNNER_TEMP/app"
+          # 01 adds two font assets upstream does not track; stage them so the
+          # "already exists in working directory" error cannot mask a real one.
+          rm -f assets/NotoSansTamil-Regular.ttf assets/NotoSansTamil-OFL.txt
+          # 08's warp/build.sh writes ../jni/x86_64/libwarp.so; 07/08 must apply
+          # ON TOP of 01-06 (patch 02 rewrote the fetchSubtitle body patch 07
+          # replaces) — that is why the loop is ordered and fatal.
+          mkdir -p jni/arm64-v8a jni/armeabi-v7a jni/x86_64
+          n=0
           for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch; do
             echo "=== $(basename "$p") ==="
-            git apply --check "$p"
-            git apply "$p"
-            echo "applied $(basename "$p")"
+            git apply --check "$p" || { echo "::error title=patch-apply::$(basename "$p") does not apply on the stack"; exit 1; }
+            git apply "$p" || { echo "::error title=patch-apply::$(basename "$p") failed to apply"; exit 1; }
+            n=$((n+1))
           done | tee "$GITHUB_WORKSPACE/patch-apply.log"
+          test "$n" -eq 8 || { echo "::error title=patch-apply::applied $n of 8 patches"; exit 1; }
           # the v5.3 player-fallback patch must actually be in the tree
           grep -c 'addSubtitleChain' src/me/champdev/weblock/PlayerActivity.java | tee -a "$GITHUB_WORKSPACE/patch-apply.log"
-          # the x86_64 warp line must actually be in warp/build.sh
           grep -n 'build x86_64' warp/build.sh | tee -a "$GITHUB_WORKSPACE/patch-apply.log"
-          echo "::notice title=patches-applied::$(grep -c '^applied ' "$GITHUB_WORKSPACE/patch-apply.log") patches applied; addSubtitleChain + warp x86_64 present"
+          # the patched file must still be a syntactically balanced Java source
+          # (a real compile happens in the build step; this is the early tripwire)
+          node -e '
+            const fs = require("fs");
+            const src = fs.readFileSync("src/me/champdev/weblock/PlayerActivity.java", "utf8");
+            const code = (() => { let o = [], i = 0, st = "c";
+              while (i < src.length) { const c = src[i], x = src[i + 1];
+                if (st === "c") { if (c === "/" && x === "/") { st = "l"; i += 2; continue; }
+                  if (c === "/" && x === "*") { st = "b"; i += 2; continue; }
+                  if (c === `"`) { st = "s"; o.push(c); i++; continue; }
+                  if (c === "'"'"'") { st = "q"; o.push(c); i++; continue; }
+                  o.push(c); i++; continue; }
+                if (st === "l") { if (c === "\n") { st = "c"; o.push(c); } i++; continue; }
+                if (st === "b") { if (c === "*" && x === "/") { st = "c"; i += 2; continue; } i++; continue; }
+                if (st === "s") { if (c === "\\") { i += 2; continue; } if (c === `"`) { st = "c"; o.push(c); } i++; continue; }
+                if (st === "q") { if (c === "\\") { i += 2; continue; } if (c === "'"'"'") { st = "c"; o.push(c); } i++; continue; }
+              } return o.join(""); })();
+            const bal = (t, a, b) => { let d = 0, m = 0; for (const ch of t) { if (ch === a) d++; else if (ch === b) { d--; m = Math.min(m, d); } } return [d, m]; };
+            for (const [a, b] of [["{", "}"], ["(", ")"], ["[", "]"]]) {
+              const [d, m] = bal(code, a, b);
+              if (d !== 0 || m < 0) { console.log(`::error title=patch-syntax::unbalanced ${a}${b} final=${d} min=${m}`); process.exit(1); }
+            }
+            const at = code.indexOf("void addSubtitleChain");
+            if (bal(code.slice(0, at), "{", "}")[0] !== 1) { console.log("::error title=patch-syntax::addSubtitleChain is not a class member"); process.exit(1); }
+            console.log("::notice title=patch-syntax-green::PlayerActivity.java tokenizes and balances; addSubtitleChain is at class depth 1");
+          '
+          echo "::notice title=patches-applied::$n of 8 patches applied; addSubtitleChain + warp x86_64 present"
 
       - name: Build the warp helper for all three ABIs (patch 08)
         run: |

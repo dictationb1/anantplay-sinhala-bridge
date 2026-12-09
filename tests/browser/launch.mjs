@@ -20,20 +20,22 @@ export async function launchChromium(chromium) {
     }
   } catch (e) { /* no local libs — CI provides them */ }
   const args = ['--no-sandbox', '--disable-dev-shm-usage', '--disable-gpu'];
-  let executablePath;
   let sparticuz = null;
   try {
-    // eslint-disable-next-line global-require
     const mod = await import('@sparticuz/chromium').catch(() => null);
     sparticuz = mod ? (mod.default || mod) : null;
   } catch (e) { sparticuz = null; }
   if (sparticuz) {
+    // Extract the binary ONLY. @sparticuz's own arg list ends in --single-process
+    // and --no-zygote, which make a multi-context run (desktop + mobile) crash
+    // when the first context closes. A plain multi-process Chromium with
+    // --no-sandbox serves this suite better; the NSS libs are on LD_LIBRARY_PATH
+    // from the block above.
     try {
-      executablePath = await sparticuz.executablePath();
-      const extra = typeof sparticuz.args === 'object' && Array.isArray(sparticuz.args) ? sparticuz.args : [];
-      return await chromium.launch({ executablePath, args: [...args, ...extra], headless: true });
+      const executablePath = await sparticuz.executablePath();
+      return await chromium.launch({ executablePath, args, headless: true });
     } catch (e) {
-      console.warn('sparticuz launch failed, falling back to Playwright default:', e && e.message);
+      console.warn('sparticuz binary failed, falling back to Playwright default:', e && e.message);
     }
   }
   return chromium.launch({ args, headless: true });

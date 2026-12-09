@@ -1,8 +1,8 @@
 diff --git a/src/me/champdev/weblock/PlayerActivity.java b/src/me/champdev/weblock/PlayerActivity.java
-index dfc0919..97857e6 100644
+index dd1c170..640b54e 100644
 --- a/src/me/champdev/weblock/PlayerActivity.java
 +++ b/src/me/champdev/weblock/PlayerActivity.java
-@@ -2526,7 +2526,60 @@ public class PlayerActivity extends Activity {
+@@ -2560,7 +2560,22 @@ public class PlayerActivity extends Activity {
                  return;
              }
          }
@@ -13,7 +13,7 @@ index dfc0919..97857e6 100644
 +    // ── v5.3 subtitle-fallback patch (upstream AnantPlay) ──────────────────────
 +    // The bridge's Sinhala listing can carry several files for one language; the old auto-pick
 +    // (found.get(0)) failed the whole video's subtitles when the FIRST file was broken upstream
-+    // (401/403/404/502) or still being translated (HTTP 202) past the two retries. Now the next
++    // (401/403/404/502) or still being translated (HTTP 202) past the retries. Now the next
 +    // file in the list is tried automatically, a failed file is never remembered as the pick, and
 +    // only when every file failed does ONE clear "subtitles failed" message appear.
 +    final java.util.Set<String> failedSubs = new java.util.HashSet<>();   // urls that failed during this playback
@@ -23,37 +23,41 @@ index dfc0919..97857e6 100644
 +        while (at < found.size() && failedSubs.contains(found.get(at).url)) at++;   // skip the ones that already failed
 +        if (at >= found.size()) { say(App.t(R.string.player_subs_failed)); return; }
 +        fetchSubtitle(found.get(at), ++subtitleRequest, 0, found, at);
-+    }
-+
-+    /** Downloads the file (unpacked, converted to UTF-8, kept for next time), then shows it as the subtitle track.
-+     *  With a `chain` (the auto path) a failure moves to the next file; without one (a pick from the list) it says so, as before. */
-+    void addSubtitle(Subs.Sub sub) {
+     }
+ 
+     // ---- Volume boost ----
+@@ -2642,10 +2657,10 @@ public class PlayerActivity extends Activity {
+     // Side-load the file and restart the stream at the same spot with it switched on
+     /** Downloads the file (unpacked, converted to UTF-8, kept for next time), then shows it as the subtitle track. */
+     void addSubtitle(Subs.Sub sub) {
+-        fetchSubtitle(sub, ++subtitleRequest, 0);
 +        fetchSubtitle(sub, ++subtitleRequest, 0, null, 0);
-+    }
-+
+     }
+ 
+-    private void fetchSubtitle(Subs.Sub sub, int request, int attempt) {
 +    private void fetchSubtitle(Subs.Sub sub, int request, int attempt, java.util.List<Subs.Sub> chain, int at) {
-+        if (!currentSubtitleRequest(request)) return;
-+        App.io.execute(() -> {
-+            try {
-+                SubFetch.Fetched fetched = Subs.fetch(sub);
-+                runOnUiThread(() -> { if (currentSubtitleRequest(request)) showSubtitle(sub, fetched); });
-+            } catch (SubFetch.RetryLaterException pending) {
-+                runOnUiThread(() -> {
-+                    if (!currentSubtitleRequest(request)) return;
-+                    if (attempt < 2) {
-+                        say(App.t(R.string.player_subs_translating));
-+                        App.main.postDelayed(() -> fetchSubtitle(sub, request, attempt + 1, chain, at), attempt == 0 ? 10000L : 25000L);
-+                    } else nextSubtitle(sub, chain, at);   // v5.3: still not ready — try the next file instead of failing the video
-+                });
-+            } catch (java.io.IOException failed) {
+         if (!currentSubtitleRequest(request)) return;
+         App.io.execute(() -> {
+             try {
+@@ -2659,15 +2674,27 @@ public class PlayerActivity extends Activity {
+                     // translation room to finish instead of showing "subtitles failed"
+                     if (attempt < 3) {
+                         say(App.t(R.string.player_subs_translating));
+-                        App.main.postDelayed(() -> fetchSubtitle(sub, request, attempt + 1), attempt == 0 ? 10000L : attempt == 1 ? 25000L : 45000L);
+-                    } else say(App.t(R.string.player_subs_failed));
++                        App.main.postDelayed(() -> fetchSubtitle(sub, request, attempt + 1, chain, at), attempt == 0 ? 10000L : attempt == 1 ? 25000L : 45000L);
++                    } else nextSubtitle(sub, chain, at);   // v5.3: still not ready — try the next file
+                 });
+             } catch (java.io.IOException failed) {
+-                runOnUiThread(() -> { if (currentSubtitleRequest(request)) say(App.t(R.string.player_subs_failed)); });
 +                runOnUiThread(() -> {
 +                    if (!currentSubtitleRequest(request)) return;
 +                    nextSubtitle(sub, chain, at);         // v5.3: a broken file (401/403/404/502) — try the next one
 +                });
-+            }
-+        });
-+    }
-+
+             }
+         });
+     }
+ 
 +    /** v5.3: a file that failed is never remembered as the pick; with a chain the next file is tried, and only
 +     *  when every file failed does one clear message appear. */
 +    private void nextSubtitle(Subs.Sub failed, java.util.List<Subs.Sub> chain, int at) {
@@ -61,39 +65,8 @@ index dfc0919..97857e6 100644
 +        for (String k : subKeys(false)) Subs.remember(k, null);   // a failed file is not the pick for next time
 +        if (chain != null && at + 1 < chain.size()) addSubtitleChain(chain, at + 1);
 +        else say(App.t(R.string.player_subs_failed));
-     }
- 
-     // ---- Volume boost ----
-@@ -2605,32 +2658,6 @@ public class PlayerActivity extends Activity {
-         Subs.show(a, App.t(R.string.audio_title), body, App.t(R.string.audio_help), () -> { setBoost.accept(0); setLevel.accept(0); after.run(); }, closed);
-     }
- 
--    // Side-load the file and restart the stream at the same spot with it switched on
--    /** Downloads the file (unpacked, converted to UTF-8, kept for next time), then shows it as the subtitle track. */
--    void addSubtitle(Subs.Sub sub) {
--        fetchSubtitle(sub, ++subtitleRequest, 0);
--    }
--
--    private void fetchSubtitle(Subs.Sub sub, int request, int attempt) {
--        if (!currentSubtitleRequest(request)) return;
--        App.io.execute(() -> {
--            try {
--                SubFetch.Fetched fetched = Subs.fetch(sub);
--                runOnUiThread(() -> { if (currentSubtitleRequest(request)) showSubtitle(sub, fetched); });
--            } catch (SubFetch.RetryLaterException pending) {
--                runOnUiThread(() -> {
--                    if (!currentSubtitleRequest(request)) return;
--                    if (attempt < 2) {
--                        say(App.t(R.string.player_subs_translating));
--                        App.main.postDelayed(() -> fetchSubtitle(sub, request, attempt + 1), attempt == 0 ? 10000L : 25000L);
--                    } else say(App.t(R.string.player_subs_failed));
--                });
--            } catch (java.io.IOException failed) {
--                runOnUiThread(() -> { if (currentSubtitleRequest(request)) say(App.t(R.string.player_subs_failed)); });
--            }
--        });
--    }
--
++    }
++
      private boolean currentSubtitleRequest(int request) {
          return request == subtitleRequest && player != null && !isFinishing() && !isDestroyed();
      }
