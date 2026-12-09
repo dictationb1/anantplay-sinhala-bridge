@@ -484,6 +484,14 @@ jobs:
           done
           n=$applied
           test "$n" -eq 8 || { echo "::error title=patch-apply::applied $n of 8 patches"; exit 1; }
+          # Fast tripwire (2 s vs 4 min): every member reference the patches ADD
+          # must resolve against the app's own sources. This is the failure the
+          # build reported as "Subs.java:643: error: cannot find symbol" — patch
+          # 03 read Catalog.Title.releaseInfo, a field that never existed, so the
+          # patched app could never compile.
+          node "$GITHUB_WORKSPACE/lab/check_patched_symbols.mjs" "$RUNNER_TEMP/app" "$GITHUB_WORKSPACE/pr-patch" \
+            | tee "$GITHUB_WORKSPACE/patched-symbols.log"
+          echo "::notice title=patched-symbols-green::$(tail -1 "$GITHUB_WORKSPACE/patched-symbols.log")"
           # the v5.3 player-fallback patch must actually be in the tree
           grep -c 'addSubtitleChain' src/me/champdev/weblock/PlayerActivity.java | tee -a "$GITHUB_WORKSPACE/patch-apply.log"
           grep -n 'build x86_64' warp/build.sh | tee -a "$GITHUB_WORKSPACE/patch-apply.log"
