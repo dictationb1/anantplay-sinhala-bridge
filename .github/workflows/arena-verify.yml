@@ -442,10 +442,20 @@ jobs:
           VERSION_CODE: '23010'
           VERSION_NAME: '2.30.1-unpatched'
         run: |
+          set +e
           cd "$RUNNER_TEMP/app"
           mkdir -p jni/arm64-v8a jni/armeabi-v7a
           sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-unpatched.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=build-unpatched::$(grep -aiE 'error|fail|cannot|unable|not found' "$GITHUB_WORKSPACE/build-unpatched.log" | head -8 | tr '\n' '|' | cut -c1-1400)"
+            exit "$rc"
+          fi
           ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-unpatched.log"
+          # record what the UNPATCHED apk carries under lib/ (the baseline the
+          # patch-08 comparison is against)
+          echo "baseline_lib_entries=$(unzip -Z1 AnantPlay-Android-test.apk | grep -c '^lib/' || true)" | tee -a "$GITHUB_WORKSPACE/build-unpatched.log"
           mkdir -p "$RUNNER_TEMP/baseline"
           cp ./*.apk "$RUNNER_TEMP/baseline/"
 
@@ -523,9 +533,19 @@ jobs:
           VERSION_CODE: '23011'
           VERSION_NAME: '2.30.1-patched'
         run: |
+          set +e
           cd "$RUNNER_TEMP/app"
           sh build.sh 2>&1 | tee "$GITHUB_WORKSPACE/build-patched.log"
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=build-patched::$(grep -aiE 'error|fail|cannot|unable|not found' "$GITHUB_WORKSPACE/build-patched.log" | head -8 | tr '\n' '|' | cut -c1-1400)"
+            exit "$rc"
+          fi
           ls -la ./*.apk | tee -a "$GITHUB_WORKSPACE/build-patched.log"
+          # what the build did with the props (the lib/ entries come from this)
+          grep -n 'cp -R jni\|zip -qr' build.sh | tee -a "$GITHUB_WORKSPACE/build-patched.log" || true
+          echo "jni_now=$(ls -R jni 2>/dev/null | tr '\n' ' ')" | tee -a "$GITHUB_WORKSPACE/build-patched.log"
           BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
           {
             echo "patched_sha256=$(sha256sum AnantPlay-Android-test.apk | cut -d' ' -f1)"
@@ -551,6 +571,10 @@ jobs:
           unzip -Z1 AnantPlay-Android-test.apk | grep -E '^lib/[^/]+/libwarp\.so$' | sort | tee abi-libs.txt
           echo '--- every zip entry under lib/ (debug aid) ---' | tee -a abi-libs.txt
           unzip -Z1 AnantPlay-Android-test.apk | grep '^lib/' | sort | tee -a abi-libs.txt
+          echo '--- jni/ on disk after the build ---' | tee -a abi-libs.txt
+          ls -R jni 2>/dev/null | tee -a abi-libs.txt || true
+          echo '--- total zip entries ---' | tee -a abi-libs.txt
+          unzip -Z1 AnantPlay-Android-test.apk | wc -l | tee -a abi-libs.txt
           missing=''
           for want in lib/x86_64/libwarp.so lib/arm64-v8a/libwarp.so lib/armeabi-v7a/libwarp.so; do
             grep -qxF "$want" abi-libs.txt || missing="$missing $want"
