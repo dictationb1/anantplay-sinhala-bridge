@@ -87,6 +87,41 @@ live checks. NOT deployed to production by this change.
   `08-warp-x86-64.patch`. Both are in the fix evidence pack with apply
   instructions; the owner applies them to AnantPlay/android.
 
+### v5.3.0 acceptance build (Arena zero-trust verification) — 2026-12-09
+
+The candidate fix pack was verified, not trusted, before anything was merged.
+This is what the verification itself changed:
+
+- **Stale version gates removed.** The pack shipped with CI-breaking pins:
+  `lab/verify_worker_v5_e2e.mjs` asserted `version === '5.2.1'` in three
+  places (the lab therefore FAILED 3/52 on its own 5.3.0 tree),
+  `tests/browser/http_contract.mjs` pinned 5.2.1 in three places,
+  `tests/local_server_test.py` pinned 5.2.1 in two places, the browser pass's
+  title check and `bridge-ui/public/index.html` still said v5.2.1. Every one
+  now reads the release version from the artifact it tests (the worker's
+  `/health`, the server's `PIPELINE_VERSION`, the page content) so a bump
+  cannot leave a literal behind.
+- **The 30-title evidence is the LOCKED list, and both halves use it.**
+  The pack's evidence used a different 30 (Matrix/Forrest Gump/Gladiator/Lion
+  King/Office/One Punch Man) than the acceptance list; `lab/acceptance-titles.mjs`
+  is now the single list, `lab/verify_live_batch30.mjs` measures production
+  (BEFORE, read-only) and `lab/verify_owner_report_v53.mjs` runs the SAME list
+  through the fixed worker (AFTER). The AFTER check now also requires real
+  cues and forbids the owner's named junk rows (Papanasam, S01E03-in-E01,
+  the S01E01 Pilot inside E02, the Romanian "sin" file) from being first.
+- **The acceptance lab is a hard CI gate** (it was only syntax-checked before),
+  alongside the live BEFORE batch, live production contract checks, a
+  full-page screenshot audit that measures each capture in-page (blank/flat/
+  clipped/tofu all fail), the APK native-ABI proof (arm64-v8a, armeabi-v7a and
+  x86_64 `libwarp.so` listed from the built APK), and the emulator landscape
+  round-trip.
+- **Evidence survives a blocked network.** Every job re-emits its measured
+  results as check-run annotations (`::notice`/`::error`) because the blob host
+  that serves Actions artifacts is unreachable from this repository's
+  automation — a green badge alone is not accepted.
+- **`local-server/__pycache__` is gone and cannot come back**: it was shipped
+  inside the fix pack; the tree ignores it and CI checks `git ls-files`.
+
 ## v5.2.1 (verification follow-up) — 2026-12-07
 
 Zero-trust verification of the v5.2.1 tree, done by re-running every gate and

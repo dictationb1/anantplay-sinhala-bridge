@@ -65,6 +65,11 @@ const EN = srtOf('an english dialogue line');
  *  rows (their dl URLs download through the captcha2 cookie flow — curl-verified
  *  live on Shawshank); 'tsdbSin' rows = TheSubtitleDB rows. */
 const TITLES = [
+  // ── the LOCKED 30-title acceptance list (lab/acceptance-titles.mjs) ────────
+  // Rows below with osSin/tsdbSin mirror a REAL live answer captured on
+  // 2026-12-09 (evidence/before/*.json). Titles the live batch only ever
+  // answered with an auto entry keep exactly that shape (no invented human
+  // rows): their AFTER expectation is the early-started, ready auto entry.
   { name: 'The Shawshank Redemption', imdb: 'tt0111161', year: '1994', type: 'movie',
     osSin: [{ file: 'The Shawshank Redemption[1994]DvDrip[Eng]-FXG.srt', release: 'The Shawshank Redemption[1994]DvDrip[Eng]-FXG', body: SIN }],
     tsdbSin: [
@@ -72,10 +77,10 @@ const TITLES = [
       { release: 'The Shawshank Redemption[1994]DvDrip[Eng]-FXG.avi', body: SIN },   // the live .avi twin
       { release: 'The Shawshank Redemption[1994]DvDrip[Eng]-FXG', body: SIN },       // the live duplicate
     ] },
-  { name: 'The Godfather', imdb: 'tt0068646', year: '1972', type: 'movie', expect: 'honest',
+  { name: 'The Godfather', imdb: 'tt0068646', year: '1972', type: 'movie',
     // the live wrong-movie row: a Telugu file inside a Godfather request — the
-    // only 'sin' source; after the fix it is dropped (mislabel) and the honest
-    // answer is the auto entry or empty, NEVER the Telugu file as a ready entry
+    // only 'sin' source; it must be validated out and NEVER served first
+    junk: ['Papanasam (Drushyam Remake) Latest Telugu Full'],
     osSin: [{ file: 'Papanasam (Drushyam Remake) Latest Telugu Full Movie.srt', release: 'Papanasam (Drushyam Remake) Latest Telugu Full Movie', body: TELUGU }] },
   { name: 'The Dark Knight', imdb: 'tt0468569', year: '2008', type: 'movie',
     osSin: [{ file: 'The Dark Knight (2008) 480p BRRip x264 AAC-ChameE.srt', release: 'The Dark Knight (2008) 480p BRRip x264 AAC-ChameE', body: SIN }] },
@@ -87,12 +92,23 @@ const TITLES = [
       { file: 'Oppenheimer.2023.720p.BluRay.999MB.x264-GalaxyRG.srt', release: 'Oppenheimer.2023.720p.BluRay.999MB.x264-GalaxyRG', body: SIN },
       { file: 'Oppenheimer.2023.1080p.BluRay.x264.AAC5.1-YTS.MX-sinhala.srt', release: 'Oppenheimer.2023.1080p.BluRay.x264.AAC5.1-YTS.MX-sinhala', body: SIN },
     ] },
+  { name: 'Avatar: The Way of Water', imdb: 'tt1630029', year: '2022', type: 'movie' },
+  { name: 'John Wick: Chapter 4', imdb: 'tt10366206', year: '2023', type: 'movie' },
+  { name: 'Spider-Man: Into the Spider-Verse', imdb: 'tt9362722', year: '2018', type: 'movie' },
+  { name: 'Titanic', imdb: 'tt0120338', year: '1997', type: 'movie',
+    osSin: [
+      { file: 'Titanic.1997.nHD.720p.x264.NhaNc3.srt', release: 'Titanic.1997.nHD.720p.x264.NhaNc3', body: SIN },
+      { file: 'TITANIC MOVIE - (1997) FULL MOVIE.srt', release: 'TITANIC MOVIE - (1997) FULL MOVIE', body: SIN },
+    ] },
   { name: 'Avengers: Endgame', imdb: 'tt4154796', year: '2019', type: 'movie',
     osSin: [
       { file: 'Avengers_Endgame_2019_Hindi_Dual_Audio_www.downloadhub.ind.in_720p_HDTC_x264.srt', release: 'Avengers_Endgame_2019_Hindi_Dual_Audio_www.downloadhub.ind.in_720p_HDTC_x264', body: SIN },
       { file: 'Avengers.Endgame.2019.720p.HDTC.GOLD-EDITION.999MB.x264-GalaxyRG.srt', release: 'Avengers.Endgame.2019.720p.HDTC.GOLD-EDITION.999MB.x264-GalaxyRG', body: SIN },
     ] },
-  { name: 'The Matrix', imdb: 'tt0133093', year: '1999', type: 'movie' },
+  { name: 'Joker', imdb: 'tt7286456', year: '2019', type: 'movie' },
+  { name: 'Inception', imdb: 'tt1375666', year: '2010', type: 'movie',
+    osSin: [{ file: 'inception 2010.ssa', release: 'inception 2010', body: SIN }],
+    tsdbSin: [{ release: 'Inception - DVDRip - XviD - 1CDRip - [DDR]', body: SIN }] },
   { name: 'Interstellar', imdb: 'tt0816692', year: '2014', type: 'movie',
     osSin: [{ file: 'Interstellar.2014.DVDScr.750MB.Ganool.com.si.srt', release: 'Interstellar.2014.DVDScr.750MB.Ganool.com.si', body: SIN }],
     tsdbSin: [{ release: 'Interstellar.2014.DVDScr.750MB.Ganool.com', body: SIN }] },
@@ -102,28 +118,14 @@ const TITLES = [
       { release: 'Parasite.2019.KOREAN.1080p.BluRay.REMUX.AVC.DTS-HD.MA.TrueHD.7.1.Atmos-FGT', body: SIN },
       { release: 'Parasite.2019.KOREAN.720p.BluRay.x264.DTS-FGT', body: SIN },
     ] },
-  { name: 'Inception', imdb: 'tt1375666', year: '2010', type: 'movie',
-    osSin: [{ file: 'inception 2010.ssa', release: 'inception 2010', body: SIN }],
-    tsdbSin: [{ release: 'Inception - DVDRip - XviD - 1CDRip - [DDR]', body: SIN }] },
-  { name: 'Forrest Gump', imdb: 'tt0109830', year: '1994', type: 'movie',
-    osSin: [{ file: 'Forrest Gump (1994) 696mb.ssa', release: 'Forrest Gump (1994) 696mb', body: SIN }] },
-  { name: 'Gladiator', imdb: 'tt0172495', year: '2000', type: 'movie',
-    osSin: [{ file: 'Gladiator.EXTENDED.2000.1080.BrRip.264.YIFY.srt', release: 'Gladiator.EXTENDED.2000.1080.BrRip.264.YIFY', body: SIN }],
-    tsdbSin: [{ release: 'Gladiator.EXTENDED.REMASTERED.2000.720p.BrRip.x264.BOKUTOX.YIFY', body: SIN }] },
-  { name: 'Titanic', imdb: 'tt0120338', year: '1997', type: 'movie',
-    osSin: [
-      { file: 'Titanic.1997.nHD.720p.x264.NhaNc3.srt', release: 'Titanic.1997.nHD.720p.x264.NhaNc3', body: SIN },
-      { file: 'TITANIC MOVIE - (1997) FULL MOVIE.srt', release: 'TITANIC MOVIE - (1997) FULL MOVIE', body: SIN },
-    ] },
-  { name: 'The Lion King', imdb: 'tt0110357', year: '1994', type: 'movie',
-    osSin: [{ file: 'LK.srt', release: 'LK', body: SIN }],
-    tsdbSin: [{ release: 'TheSubtitleDB', body: SIN }] },
   { name: 'Breaking Bad S01E01', imdb: 'tt0903747', season: 1, episode: 1, year: '2008', type: 'series',
     // the live answers: the mislabeled baiscope-named Romanian file + the HaxxOr row
+    junk: ['baiscopedownload'],
     osSin: [{ file: 'Breaking.Bad.S01E01.720p.Bluray.x265-HaxxOr.srt', release: 'Breaking.Bad.S01E01.720p.Bluray.x265-HaxxOr', body: SIN }],
     tsdbSin: [{ release: 'www.baiscopedownload.com-Breaking.Bad.S01._.1.720p.BRRip.x264-Visionx', body: ROMANIAN }] },
   { name: 'Breaking Bad S01E02', imdb: 'tt0903747', season: 1, episode: 2, year: '2008', type: 'series',
     // the LIVE wrong-episode answer: the API answers the S01E01 Pilot file too
+    junk: ['S01E01'],
     osSin: [
       { file: 'Breaking.Bad.S01E02.720p.Bluray.x265-HaxxOr.srt', release: 'Breaking.Bad.S01E02.720p.Bluray.x265-HaxxOr', body: SIN },
       { file: 'Breaking_Bad_S01E01_Pilot_720p_10bit_BluRay_2CH_x265_HEVC_PSA.srt', release: 'Breaking_Bad_S01E01_Pilot_720p_10bit_BluRay_2CH_x265_HEVC_PSA', body: SIN },
@@ -133,29 +135,28 @@ const TITLES = [
     tsdbSin: [{ release: ' Oshan-SinhalaGame.of.Thrones.S01E01.Winter.Is.Coming.720p', body: SIN }] },
   { name: 'Game of Thrones S01E02', imdb: 'tt0944947', season: 1, episode: 2, year: '2011', type: 'series' },
   { name: 'Stranger Things S01E01', imdb: 'tt4574334', season: 1, episode: 1, year: '2016', type: 'series' },
-  { name: 'Squid Game S01E01', imdb: 'tt10919420', season: 1, episode: 1, year: '2021', type: 'series' },
-  { name: 'Wednesday S01E01', imdb: 'tt13443470', season: 1, episode: 1, year: '2022', type: 'series',
-    osSin: [{ file: 'Wednesday.S01E01.srt', release: 'Wednesday.S01E01.1080p.NF.WEB-DL', body: SIN }] },
   { name: 'Money Heist S01E01', imdb: 'tt6468322', season: 1, episode: 1, year: '2017', type: 'series',
-    // the live wrong-identity row: the KOREAN remake's file inside the original
+    // the live wrong-identity row: the KOREAN remake's file is indexed under the
+    // original show's id. The original file outranks it; the Korea twin may
+    // remain LOWER in the manual list (documented limitation, never first).
+    junkFirst: ['Korea'],
     osSin: [
       { file: 'Money.Heist.S01E01.srt', release: 'Money.Heist.S01E01.1080p', body: SIN },
       { file: 'Money.Heist.Korea.S01E01.srt', release: 'Money.Heist.Korea.S01E01.1080p', body: SIN },
     ] },
-  { name: 'The Office US S01E01', imdb: 'tt0386676', season: 1, episode: 1, year: '2005', type: 'series' },
-  { name: 'Attack on Titan S01E01', imdb: 'tt2560140', season: 1, episode: 1, year: '2013', type: 'series', expect: 'honest',
+  { name: 'Squid Game S01E01', imdb: 'tt10919420', season: 1, episode: 1, year: '2021', type: 'series' },
+  { name: 'Wednesday S01E01', imdb: 'tt13443470', season: 1, episode: 1, year: '2022', type: 'series',
+    osSin: [{ file: 'Wednesday.S01E01.srt', release: 'Wednesday.S01E01.1080p.NF.WEB-DL', body: SIN }] },
+  { name: 'The Last of Us S01E01', imdb: 'tt3581920', season: 1, episode: 1, year: '2023', type: 'series' },
+  { name: 'Attack on Titan S01E01', imdb: 'tt2560140', season: 1, episode: 1, year: '2013', type: 'series', anime: true,
     // the live wrong-episode row: the file says S1-03 for an E01 request — the
-    // only 'sin' source; after the fix it is dropped (episode mismatch) and the
-    // honest answer is the auto entry or empty, NEVER the S01E03 file
+    // only 'sin' source; it must be dropped, never served first
+    junk: ['S01E03'],
     osSin: [{ file: 'Attack.on.Titan.S01E01.srt', release: 'Shingeki.no.Kyojin.S01E03.1080p', body: SIN }] },
-  { name: 'Naruto S01E01', imdb: 'tt0409591', season: 1, episode: 1, year: '2002', type: 'series' },
-  { name: 'Death Note S01E01', imdb: 'tt0877057', season: 1, episode: 1, year: '2006', type: 'series' },
-  { name: 'Demon Slayer S01E01', imdb: 'tt9335498', season: 1, episode: 1, year: '2019', type: 'series' },
-  { name: 'One Punch Man S01E01', imdb: 'tt4508902', season: 1, episode: 1, year: '2015', type: 'series',
-    osSin: [
-      { file: 'One Punch Man 1x01.sinhala.srt', release: 'One Punch Man 1x01.sinhala', body: SIN },
-      { file: 'One Punch Man 1x01.si.srt', release: 'One Punch Man 1x01.si', body: SIN },
-    ] },
+  { name: 'One Piece S01E01', imdb: 'tt0388629', season: 1, episode: 1, year: '1999', type: 'series', anime: true },
+  { name: 'Naruto S01E01', imdb: 'tt0409591', season: 1, episode: 1, year: '2002', type: 'series', anime: true },
+  { name: 'Death Note S01E01', imdb: 'tt0877057', season: 1, episode: 1, year: '2006', type: 'series', anime: true },
+  { name: 'Demon Slayer: Kimetsu no Yaiba S01E01', imdb: 'tt9335498', season: 1, episode: 1, year: '2019', type: 'series', anime: true },
 ];
 const fixtureOf = {};   // 'imdb:s:e' → fixture
 for (const t of TITLES) fixtureOf[`${t.imdb}:${t.season || 0}:${t.episode || 0}`] = t;
@@ -413,12 +414,34 @@ try {
     const hasSource = (t.osSin && t.osSin.length) || (t.tsdbSin && t.tsdbSin.length);
     const junkOnly = t.expect === 'honest';   // the only rows are wrong-movie/-episode/mislabel junk
     if (hasSource && !junkOnly) {
-      check(`AFTER ${t.name}: the FIRST Sinhala entry downloads HTTP 200 with Sinhala script`,
-        first && first.http === 200 && first.sinhala, downloads.map((d) => [d.fileName, d.http]));
+      // THE ACCEPTANCE RULE (identical to the live BEFORE lab): the FIRST Sinhala
+      // entry must download 200, parse as an SRT with real cues and carry the
+      // claimed script. 502/202 as the final player result is a failure here.
+      check(`AFTER ${t.name}: the FIRST Sinhala entry downloads HTTP 200 with real Sinhala cues`,
+        !!first && first.http === 200 && first.sinhala && first.cues >= 3, downloads.map((d) => [d.fileName, d.http, d.cues]));
     } else {
-      check(`AFTER ${t.name}: no ready Sinhala entry is offered broken (honest empty or finished auto)`,
+      check(`AFTER ${t.name}: no broken first entry (honest empty or a finished auto entry)`,
         downloads.length === 0 || (first && (first.http === 200 || first.http === 404 || first.http === 502)),
         downloads.map((d) => [d.fileName, d.http]));
+    }
+    // ── the owner's named junk must never be the served first entry ─────────
+    // (Godfather→Papanasam Telugu, AoT E01→S01E03 file, BB E02→S01E01 Pilot,
+    //  Breaking Bad E01→the Romanian "sin" file). A row that is validated out
+    // disappears; a row that survives MUST NOT be first.
+    if (Array.isArray(t.junk) && t.junk.length) {
+      const firstFile = (first && first.fileName) || '';
+      check(`AFTER ${t.name}: none of the known junk rows is the first entry (${t.junk.join(', ')})`,
+        !t.junk.some((j) => j && new RegExp(j.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i').test(firstFile)),
+        firstFile);
+    }
+    if (Array.isArray(t.junkFirst) && t.junkFirst.length) {
+      const firstFile = (first && first.fileName) || '';
+      check(`AFTER ${t.name}: the wrong-identity twin is never first (${t.junkFirst.join(', ')})`,
+        !t.junkFirst.some((j) => j && firstFile.toLowerCase().includes(String(j).toLowerCase())), firstFile);
+    }
+    // the first served file must be a REAL Sinhala track whenever it is 200
+    if (first && first.http === 200) {
+      check(`AFTER ${t.name}: the served first entry parses as an SRT with >= 3 cues`, first.cues >= 3, first.cues);
     }
     check(`AFTER ${t.name}: zero wrong-episode files`, wrongEpisode.length === 0, wrongEpisode);
     check(`AFTER ${t.name}: zero duplicate release names`,
