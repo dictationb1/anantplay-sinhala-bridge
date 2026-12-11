@@ -197,7 +197,7 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 | `lab/verify_worker_v5_e2e.mjs` | **v5 live lab**: manifest + listing + 202→200 ZWJ + v2.27.1 validators + SSRF + whisper + `/api/diag` (52 assertions) |
 | `lab/verify_worker_v4_e2e.mjs` · `verify_worker_v41_e2e.mjs` · `verify_worker_e2e.mjs` | the v4 / v4.1 / v3 live labs (27 / 35 / 30 assertions) |
 | `pr-patch/` | **eight** stack-ordered patches (`git apply` verified against the v2.30.1 pin `da76dcc` AND upstream HEAD v2.31.0) — Noto Tamil font, HTTP-202 retry extension, year-aware IMDb lookup, year-scoped remembered picks, subtitle-cache TTL, episode-parsing boundaries, the player subtitle-fallback chain (07), x86_64 warp (08). See `docs/ANANTPLAY_UPSTREAM_ISSUES.md` |
-| `tests/` | 19 node suites · **704 checks** (`node tests/run-all.js`, executed; incl. the disappearing-subs suite) + 52 python (32 local-server, 20 CI-workflow) + 2 executed browser suites in CI (56 dashboard assertions, 23 HTTP-contract assertions) + 15 emulator assertions on a KVM runner |
+| `tests/` | 19 node suites · **713 checks** (`node tests/run-all.js`, executed; incl. the disappearing-subs suite) + 52 python (32 local-server, 20 CI-workflow) + 2 executed browser suites in CI (56 dashboard assertions, 23 HTTP-contract assertions) + 15 emulator assertions on a KVM runner |
 | `docs/` | `TROUBLESHOOTING.md` (**v5.2**), `ANANTPLAY_UPSTREAM_ISSUES.md` (**v5.2**), `RELEASE_REPORT_v5.1.md`, `SETUP-EN.md`, `SETUP-SI.md`, `REPORT.md` |
 
 ## Security model (hardened baseline, re-verified)
@@ -235,7 +235,7 @@ listing + human-token delivery + Groq-only transcribe; translation runs on the W
 ```sh
 npm ci
 npm run scan:secrets                                                    # zero AIza…/gsk_… literals
-node tests/run-all.js                                                  # 704 PASS / 0 FAIL (19 files)
+node tests/run-all.js                                                  # 713 PASS / 0 FAIL (19 files)
 python3 -m unittest discover -s tests -p 'local_server_test.py' -v    # 32 OK (real HTTP incl. /api/diag)
 python3 -m unittest discover -s tests -p 'ci_workflow_test.py' -v     # 20 OK (yaml.safe_load + every gate wired)
 ./node_modules/.bin/wrangler deploy --dry-run                          # EXIT 0
@@ -252,3 +252,31 @@ mocks for **every** provider and source — no keys, no external services, herme
 
 No uploaded `.zip` archive is tracked; the fixtures in `tests/fixtures/` are synthetic, and
 `tests/fixtures/pack.zip` (752 bytes) exists only for the extraction tests.
+
+### Verification run — 2026-12-11 (zero-trust acceptance, all gates green)
+
+Executed on GitHub Actions: run `48882091464` at `b422978` — **arena-verify
+SUCCESS (all 6 jobs)** and **CI SUCCESS** (`48882091477`). Every number below
+is an executed check-run annotation, not a claim:
+
+| gate | executed result |
+|---|---|
+| node suite · python · secrets · dry-run · v5 lab | **713 PASS / 0 FAIL** (19 files) · 52 OK · zero key literals · EXIT 0 · 52/52 |
+| patches 01→08 apply-check | OK against AnantPlay **v2.30.1** (`da76dcc`) and **v2.31.0** (`434abc2`) |
+| disappearing-subtitles real tests | **36 PASS / 0 FAIL** on the real `PlayerActivity.java` with the full 8-patch stack (27 offline) |
+| live BEFORE — production v5.3.0, 45 titles, read-only | first-entry OK **12/45** · honest empty 7/45 · 202-stalled dominant — the owner's class structure reproduced (counts drift with live state; measured 22:17Z) |
+| preview AFTER — v5.3.1 `wrangler dev`, real upstreams, warm steady state | **AFTER GATE PASS** — first-entry OK **22/45** · honest empty **23/45** · dead 5xx **0** · stalled 202 **0** · wrong-episode **0** |
+| id verification (owner's 15 extra ids vs the app's own catalog) | **PASS** — 8 OK · 4 unknown-to-Cinemeta (honest empty, owner re-verifies) · 3 wrong ids reported as owner actions (`tt8615690`→"Episode #1.652", `tt10733694`→"Episode #1.3121", `tt0049997`→"The Big Moment"; catalog ids printed) · **0 wrong-identity served** |
+| browser (chromium desktop + mobile · manifest/health/UI contract) | PASS |
+| Android build (unpatched + all 8 patches · ABI proof) | PASS |
+| Android emulator (KVM · API33 · patched APK · landscape + addon prefs) | PASS |
+
+Three defects were found by these gates and fixed in this branch: the
+line-aware passthrough misclassification in the translation-integrity
+validator (multi-line SFX cues were honest-refused as English echoes), the
+honest **`no-translation`** escalation (a provider chain that can never serve
+a title now answers a clean honest empty instead of a permanent 502 first
+entry), and `failCount` being dropped across stale-error re-runs. Runner-egress
+limits seen only from CI (OpenSubtitles Cloudflare challenge, Lankan hosts
+unreachable) are captured in the run's `preview-diag` annotations —
+production's Cloudflare egress is unaffected.
