@@ -306,4 +306,9 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         self.assertIn("BATCH_SET", lab)
         self.assertIn("GATE", lab)
         self.assertIn("STALLED 202", lab)
+        # the warm steady-state methodology (production's BEFORE ran warm) and
+        # the ONE honored Retry-After retry for a 5xx first entry
+        self.assertIn("const WARM", lab)
+        self.assertIn("WARM-UP: pre-listing", lab)
+        self.assertIn("honored Retry-After", lab)
         self.assertIn("DEAD first entry", lab)

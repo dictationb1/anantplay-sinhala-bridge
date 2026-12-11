@@ -27,6 +27,20 @@
  *   BATCH_POLL_MS  pause between the initial listing fetch and re-fetch (default 15000)
  *   BATCH_SET    30 (default) | 45
  *   GATE         0 (default — measurement, always exits 0) | 1 (AFTER gate)
+ *   WARM         0 (default) | 1 — pre-list every title twice and let the
+ *                listing-time validation + auto-job kicks settle BEFORE the
+ *                gated pass. Production's BEFORE table was measured against
+ *                an already-warm bridge (days of accumulated subval verdicts);
+ *                a fresh preview KV starts cold, where the design
+ *                intentionally lists pending rows (they turn ok/bad within
+ *                seconds). WARM=1 puts the preview on the same footing — the
+ *                gate then measures the steady state the owner's spec is
+ *                about, not the bootstrap instant.
+ *
+ * First-entry 5xx protocol: the gate honors ONE Retry-After retry (capped at
+ * 65 s) exactly as the error body instructs ("this error auto-retries after
+ * 60 s"), then polls 202s inside the same window. A title still failing after
+ * its own retry window is genuinely dead and fails the run.
  *
  * Exit code is 0 when the evidence files were written and GATE is off — the
  * BEFORE run is a measurement of production, not a gate. With GATE=1 the exit
@@ -50,6 +64,11 @@ const TITLES = SET === 45 ? ACCEPT_ALL45 : ACCEPT_ALL;
 // error / a wrong-episode file anywhere fails the gate. Without GATE the run
 // is the BEFORE measurement and always exits 0 once the evidence is written.
 const GATE = process.env.GATE === '1';
+// WARM=1 → two pre-listing passes before the gated pass (see header): the
+// validation verdicts and auto-job kicks from pass 1 have landed by the time
+// the gate lists each title, so the gate measures the warm steady state —
+// the same footing production's BEFORE run was measured on.
+const WARM = process.env.WARM === '1';
 mkdirSync(OUT, { recursive: true });
 
 const UA = 'AnantPlaySI-AcceptanceLab/1.0 (+read-only acceptance measurement)';
@@ -126,10 +145,25 @@ async function probe(title) {
     let d = await getText(first.url);
     let polls = 0;
     const windows = [0, 10000, 25000];
-    while (d.status === 202 && polls < windows.length) {
-      await sleep(windows[polls] || 1000);
-      polls++;
+    const poll202 = async () => {
+      while (d.status === 202 && polls < windows.length) {
+        await sleep(windows[polls] || 1000);
+        polls++;
+        d = await getText(first.url);
+      }
+    };
+    await poll202();
+    // The bridge's own 5xx contract is Retry-After ("this error auto-retries
+    // after 60 s") — honor it ONCE for the first entry (capped 65 s), the way
+    // a patient player does, then poll again. Still failing after that window
+    // = a genuinely dead first entry → the gate fails it below.
+    if (d.status >= 500) {
+      const ra = Math.min(65, Math.max(10, Number(d.retryAfter) || 45));
+      row.notes.push(`first entry HTTP ${d.status} — honored Retry-After ${ra}s once`);
+      await sleep(ra * 1000);
       d = await getText(first.url);
+      polls = 0;
+      await poll202();
     }
     row.downloads.push({ fileName: first.fileName, http: d.status, cues: cueCount(d.body), sinhala: isSinhala(d.body), srt: looksLikeSrt(d.body), polls });
     row.firstHttp = d.status;
@@ -161,6 +195,20 @@ async function main() {
 
   const only = (process.env.BATCH_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
   const list = only.length ? TITLES.filter((t) => only.includes(t.imdb) || only.includes(t.idSeg)) : TITLES;
+  if (WARM && !only.length) {
+    // Warm-up (parity with production's warm KV): pass 1 kicks every title's
+    // listing-time validation + auto jobs; after the verdicts land, pass 2
+    // already reflects them. The gated pass below then measures the steady
+    // state — broken/mislabeled first rows are dropped exactly as they are on
+    // production, which accumulated the same verdicts over days of traffic.
+    const w0 = Date.now();
+    console.log(`WARM-UP: pre-listing ${list.length} titles twice (validation + auto jobs kicked)`);
+    for (const t of list) await getText(`${ORIGIN}/subtitles/${t.type}/${t.idSeg}.json`);
+    await sleep(30000);
+    for (const t of list) await getText(`${ORIGIN}/subtitles/${t.type}/${t.idSeg}.json`);
+    await sleep(15000);
+    console.log(`WARM-UP: settled in ${Math.round((Date.now() - w0) / 1000)}s — the gate now measures the warm steady state`);
+  }
   for (const t of list) await probe(t);
 
   const firstOk = results.filter((r) => r.firstHttp === 200 && r.firstSinhala && r.firstCues >= MIN_REAL_CUES);

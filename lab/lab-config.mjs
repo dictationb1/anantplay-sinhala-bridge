@@ -43,7 +43,24 @@ export function writeLabConfig(root) {
   if (!text.includes('main = "worker/src/index.js"')) throw new Error('wrangler.lab.toml: main lost');
   if (!text.includes('bced026adaee4ddaa641a033a2ddb552')) throw new Error('wrangler.lab.toml: SUBS_KV id lost');
   if (!text.includes('[assets]')) throw new Error('wrangler.lab.toml: [assets] lost');
+  // v5.3.1 lab-only rate headroom: the 45-title preview gate runs the whole
+  // set in MINUTES from ONE IP, while the validate/jobstart/humantoken
+  // buckets are per-hour household-pace + token-farm guards (120/240/120).
+  // Without headroom the cold-start warm-up would be throttled BY DESIGN and
+  // the gate would measure the throttle instead of the bridge. Production
+  // wrangler.toml keeps its defaults — these vars exist only in this
+  // gitignored generated file, and only the numbers the gate needs change.
+  const labText = text + [
+    '',
+    '# lab-only: rate headroom for the 45-title gate (one IP, minutes not hours)',
+    '# production keeps RATE_VALIDATE_PER_HOUR=120 / RATE_JOBSTART_PER_HOUR=240',
+    '[vars]',
+    'RATE_VALIDATE_PER_HOUR = "600"',
+    'RATE_JOBSTART_PER_HOUR = "600"',
+    'RATE_HUMANTOKEN_PER_HOUR = "600"',
+    '',
+  ].join('\n');
   const path = join(root, 'wrangler.lab.toml');
-  writeFileSync(path, text);
+  writeFileSync(path, labText);
   return path;
 }

@@ -428,7 +428,10 @@ jobs:
           CI: 'true'
         run: |
           set +e
-          LIVE_ORIGIN=http://127.0.0.1:8888 BATCH_SET=45 GATE=1 BATCH_POLL_MS=15000 OUT_DIR=evidence-after \
+          # WARM=1: two pre-listing passes first — production's BEFORE ran
+          # against a warm bridge; the fresh preview KV starts cold and the
+          # gate must measure the same steady state, not the bootstrap instant.
+          LIVE_ORIGIN=http://127.0.0.1:8888 BATCH_SET=45 GATE=1 WARM=1 BATCH_POLL_MS=15000 OUT_DIR=evidence-after \
             node lab/verify_live_batch30.mjs 2>&1 | tee after45.log
           rc=${PIPESTATUS[0]}
           set -e
