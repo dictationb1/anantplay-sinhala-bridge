@@ -575,9 +575,9 @@ test('google_gtx: a failed pa trips into the keyless gtx fallback (the live 403 
 });
 
 test('chain: keyless env → [google_gtx] (+workers_ai when the [ai] binding exists)', () => {
-  assert.deepEqual(chainOf({}, 'si'), ['google_gtx']);
-  assert.deepEqual(chainOf({ AI: { run: async () => '' } }, 'si'), ['workers_ai', 'google_gtx']);
-  assert.ok(DEFAULT_CHAIN.endsWith('google_gtx'));
+  assert.deepEqual(chainOf({}, 'si'), ['google_gtx']);   // v5.3.1: gtx still the only keyless provider
+  assert.deepEqual(chainOf({ AI: { run: async () => '' } }, 'si'), ['google_gtx', 'workers_ai']);  // v5.3.1: gtx BEFORE the LLMs (pa stalls burned the budget first)
+  assert.ok(DEFAULT_CHAIN.indexOf('google_gtx') < DEFAULT_CHAIN.indexOf('gemini'), 'gtx before gemini');
 });
 
 // ── §9 Dashboard Tab 4 — the Live Auto-Translate E2E test ─────────────────────
@@ -602,11 +602,11 @@ test('Tab 4 UI: the E2E button + panel exist; the flow is textContent-only', asy
 });
 
 test('version: 5.1.0 everywhere the contract reads it', async () => {
-  assert.equal(PIPELINE_VERSION, '5.3.0');
+  assert.equal(PIPELINE_VERSION, '5.3.1');
   const m = manifestBody('https://x.example');
-  assert.equal(m.version, '5.3.0');
+  assert.equal(m.version, '5.3.1');
   const h = await (await handleRequest(new Request(ORIGIN + '/api/diag'), { SUBS_KV: kvMock() })).json();
-  assert.equal(h.version, '5.3.0');
+  assert.equal(h.version, '5.3.1');
   assert.ok(h.subrequests && typeof h.subrequests.used === 'number', 'the live subrequest budget is reported');
 });
 

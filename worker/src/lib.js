@@ -819,7 +819,7 @@ async function deleteStoredSrt(env, token) {
 // upstream subtitle providers (server-side only — real User-Agent)
 // ─────────────────────────────────────────────────────────────────────────────
 
-const OS_UA = 'TemporaryUserAgent'; // OpenSubtitles legacy REST required UA (SubOs.java:26)
+const OS_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'; // v5.3.1 FIX (live-proven 2026-12-11): dl.opensubtitles.org serves gz files to a BROWSER UA; the legacy 'TemporaryUserAgent' hits Cloudflare's cf-mitigated:challenge 403 on every download (the v5.3 cookie handshake was correct but the UA was wrong). The REST search endpoint still accepts any UA.
 const SUBDL_UA = 'Mozilla/5.0 (X11; Linux x86_64) AnantPlaySiBridge/3.0';
 
 /** Legacy OpenSubtitles REST search (no key, no login) — the SAME API official

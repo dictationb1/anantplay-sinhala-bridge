@@ -182,7 +182,7 @@ const ORIGIN = 'https://bridge.example';
   console.log('── §4 single-flight job lock ──');
   const m = mockProviders();
   const kv = kvMock();
-  const env = { SUBS_KV: kv, GEMINI_API_KEY: 'k', GEMINI_API_BASE: GEMINI_MOCK_BASE };
+  const env = { SUBS_KV: kv, GEMINI_API_KEY: 'k', GEMINI_API_BASE: GEMINI_MOCK_BASE, TRANSLATION_CHAIN: 'gemini' }; // v5.3.1: pin the chain — gtx (keyless) now precedes the LLMs by default and would take the batch first
   const ctx = { waited: [], waitUntil(p) { this.waited.push(p); } };
   // first call starts the job
   const res1 = await handleRequest(new Request(ORIGIN + '/subtitles/movie/tt34890576.json?title=Clayface&fresh=1'), env, ctx);
@@ -290,6 +290,7 @@ const ORIGIN = 'https://bridge.example';
   const calls = [];
   const env = {
     SUBS_KV: kvMock(),
+    TRANSLATION_CHAIN: 'workers_ai',  // v5.3.1: pin the chain under test
     AI: {
       async run(model, input) {
         calls.push(model);

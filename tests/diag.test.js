@@ -140,7 +140,7 @@ test('/api/diag: version 5.2.1 + runtime booleans + 9 adapters with the public i
   assert.equal(res.headers.get('cache-control'), 'no-store');
   const j = await res.json();
   assert.equal(j.ok, true);
-  assert.equal(j.version, '5.3.0');
+  assert.equal(j.version, '5.3.1');
   assert.equal(j.runtime.kvBound, true);
   assert.equal(j.runtime.aiBound, false);
   assert.equal(j.runtime.storage, 'kv');

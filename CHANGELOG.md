@@ -1,6 +1,35 @@
 # Changelog — AnantPlay Sinhala/Tamil Subtitle Bridge
 
-Version truth (v5.3.0): this file, `package.json`, `README.md` and `wrangler.toml`
+## v5.3.1 (the live-502 + 202-forever hotfix) — 2026-12-11
+
+Zero-trust reproduction against the LIVE v5.3.0 worker (45 titles: the locked
+30 + the owner's Tamil/old 15) found two production playback failures:
+first Sinhala entry 200 was only 10/45 (23 dead-502 first entries, 10
+202-forever, 6 honest-empty — all 5 Tamil titles have ids Cinemeta does not
+know; TheSubtitleDB answers not_found for them too).
+
+- **ROOT CAUSE (A) — the OpenSubtitles download User-Agent.** Live-proven by
+  direct curl from this environment: `dl.opensubtitles.org` serves the gz
+  file to a BROWSER UA, but the worker's legacy `TemporaryUserAgent`
+  (SubOs.java:26) gets `cf-mitigated: challenge` 403 from Cloudflare on
+  EVERY download. The v5.3 captcha2 cookie-handshake code was correct; the
+  UA was wrong. FIX: `OS_UA` is now a desktop-Chrome UA (worker +
+  local server). Verified live: with the browser UA the same URL downloads
+  a real 1,688-cue Sinhala gz file (52 KB) in one retry with the cookie.
+- **ROOT CAUSE (B) — the translation chain order.** Production chain was
+  pa → gemini → workers_ai → google_gtx (no Azure key configured). A pa
+  stall burned the full 10-minute deadline before the keyless gtx (proven
+  fast: 0.4 s / 500 lines live) ever ran; live-proven on tt0068646: 14+ min
+  stuck at progress 3/4, then a deadline 502, repeatedly. FIX:
+  DEFAULT_CHAIN is now `pa,azure,google_v3,google_gtx,gemini,workers_ai` —
+  the keyless gtx runs BEFORE the LLMs. Tests updated and pinned.
+- Version bumped 5.3.0 → 5.3.1 (package.json, PIPELINE_VERSION, local
+  server, README, dashboard).
+- Recommended for the owner's deploy (NOT done here — no-deploy rule):
+  `npx wrangler secret put AZURE_TRANSLATOR_KEY` (2M chars/month free) makes
+  Azure the first deterministic MT and removes reliance on keyless endpoints.
+
+Version truth (v5.3.1): this file, `package.json`, `README.md` and `wrangler.toml`
 all carry the **same** version. Earlier releases drifted (README/docs said
 v5.1.0 or v5.2.0 inconsistently); `VERSIONING.md` defines what the numbers mean.
 The historical release reports under `docs/RELEASE_REPORT_*.md` describe the tree

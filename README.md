@@ -1,6 +1,6 @@
-# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.3.0 (ONE URL · update-proof · official-AnantPlay native)
+# AnantPlay Sinhala/Tamil Subtitle Bridge — v5.3.1 (ONE URL · update-proof · official-AnantPlay native)
 
-> **v5.3.0** is the playback-failure fix release, built from a live zero-trust
+> **v5.3.1** is the playback-failure fix release, built from a live zero-trust
 > reproduction of the owner's report: the OpenSubtitles legacy download cookie
 > handshake (every dl.opensubtitles.org link 401/502'd), listing-time download
 > validation with prefetch (a broken first entry can no longer be the auto-pick),

@@ -1,6 +1,6 @@
 {
   "name": "anantplay-si-subs-bridge",
-  "version": "5.3.0",
+  "version": "5.3.1",
   "private": true,
   "description": "ONE-URL Sinhala/Tamil/English subtitle engine v5.2 for Official AnantPlay (v2.27.1+): Stremio-addon contract + Sri Lankan human-source fleet (piratelk/zoom/baiscope/subz) + TheSubtitleDB Whisper-ai + multi-language pivot translation (EN\u2192HI\u2192TA/SI\u2192ES\u2192FR\u2192KO\u2192JA) + <25s HTTP-202 lazy delivery + Whisper audio-to-SRT studio (Cloudflare Worker + LAN local server)",
   "main": "worker/src/index.js",

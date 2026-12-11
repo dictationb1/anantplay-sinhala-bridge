@@ -279,7 +279,7 @@ const readRepo = (rel) => readFileSync(join(ROOT, rel), 'utf8');
 test('release version is identical in package.json, package-lock.json and PIPELINE_VERSION', () => {
   const pkg = JSON.parse(readRepo('package.json'));
   const lock = JSON.parse(readRepo('package-lock.json'));
-  check('package.json version is 5.3.0', pkg.version === '5.3.0', pkg.version);
+  check('package.json version is 5.3.1', pkg.version === '5.3.1', pkg.version);
   check('package-lock.json version matches package.json', lock.version === pkg.version, lock.version + ' vs ' + pkg.version);
   check('package-lock.json root packages[""].version matches', lock.packages && lock.packages[''] && lock.packages[''].version === pkg.version,
     lock.packages && lock.packages[''] && lock.packages[''].version);
