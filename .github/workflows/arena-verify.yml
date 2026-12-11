@@ -441,6 +441,7 @@ jobs:
             console.log(out.join(" | "));
           ' 2>/dev/null)
           echo "::notice title=after-titles::${line:0:30000}"
+          echo "::notice title=warmup::$(grep -a 'WARM-UP' after45.log | tr '\n' '|' | cut -c1-600)"
           echo "::notice title=after-batch-summary::$(grep -aE 'first Sinhala entry OK|honest empty|AFTER GATE' after45.log | tr '\n' '|' | cut -c1-1200)"
           if [ "$rc" -ne 0 ]; then
             echo "::error title=after-gate-failed::$(grep -aE '✗|STALLED|DEAD|GATE FAIL' after45.log | head -24 | tr '\n' '|' | cut -c1-2400)"

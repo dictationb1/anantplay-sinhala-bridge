@@ -144,7 +144,12 @@ async function probe(title) {
     const first = row.entries[0];
     let d = await getText(first.url);
     let polls = 0;
-    const windows = [0, 10000, 25000];
+    // v5.3.1 translation deadline: real gtx runs on a full movie take
+    // MINUTES (not seconds) on the runner — the ladder now spans ~145 s so a
+    // slow-but-successful translation can finish inside the gate, matching
+    // the AnantPlay poll-until-done protocol ('translation deadline' in the
+    // acceptance spec). Only titles still answering 202 ever wait this out.
+    const windows = [0, 10000, 15000, 30000, 40000, 50000];
     const poll202 = async () => {
       while (d.status === 202 && polls < windows.length) {
         await sleep(windows[polls] || 1000);
@@ -164,6 +169,18 @@ async function probe(title) {
       d = await getText(first.url);
       polls = 0;
       await poll202();
+    }
+    // v5.3.1: a first entry that VANISHED mid-handling (404 no-translation —
+    // the honest escalation hid the auto entry between our listing and our
+    // download) means the bridge now lists NO Sinhala for this title: re-read
+    // the listing and judge the honest state it currently offers.
+    if (d.status === 404) {
+      const relist = await getText(url);
+      if (relist.status === 200) {
+        const sin2 = entriesOf(relist.body).filter((e) => e && e.lang === 'sin');
+        row.notes.push(`first entry vanished (404) — re-listed: ${sin2.length} sin entry/entries remain`);
+        if (sin2.length === 0) { row.sinCount = 0; row.entries = []; }
+      }
     }
     row.downloads.push({ fileName: first.fileName, http: d.status, cues: cueCount(d.body), sinhala: isSinhala(d.body), srt: looksLikeSrt(d.body), polls });
     row.firstHttp = d.status;

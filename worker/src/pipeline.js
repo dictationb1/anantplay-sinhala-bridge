@@ -1443,12 +1443,22 @@ async function resumeTranslationJob(env, jobId) {
     // instead of a permanent 502 first entry — then one more attempt cycle.
     // The FIRST failure keeps the v5.1 contract exactly (listed, 60 s retry).
     job.failCount = Number(job.failCount || 0) + 1;
-    if (job.failCount >= 2) {
+    // v5.3.1 IMMEDIATE escalation for INTEGRITY REFUSALS: the validator
+    // already re-asked the whole failover chain once inside this run — a
+    // refusal after that retry is content-DETERMINISTIC (gtx echoing proper
+    // nouns / invented terms the keyless chain never recovers), so a second
+    // full run minutes later adds nothing but a permanent 502 first entry
+    // (live-proven: the preview gate can never out-wait a multi-minute run +
+    // 60 s error TTL inside its poll budget). Transient failures (quota,
+    // deadline, download) keep the original two-strike rule below.
+    const integrityRefusal = /^validator:/.test(String(job.error || ''));
+    if (integrityRefusal || job.failCount >= 2) {
       job.errorCode = 'no-translation';
-      job.error = 'translation unavailable after ' + job.failCount + ' consecutive attempts — ' + job.error;
+      if (!integrityRefusal) job.error = 'translation unavailable after ' + job.failCount + ' consecutive attempts — ' + job.error;
       try {
         recordEvent('job', jobId, 'escalate', 'no-translation', 0,
-          job.failCount + ' consecutive provider failures → honest no-translation verdict (auto entry hidden 15 min)');
+          (integrityRefusal ? 'integrity refusal after the in-run failover retry' : job.failCount + ' consecutive provider failures')
+          + ' → honest no-translation verdict (auto entry hidden 15 min)');
       } catch (err) { /* diag only */ }
     }
     await putJob(env, job);

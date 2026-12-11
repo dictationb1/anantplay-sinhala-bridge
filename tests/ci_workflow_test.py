@@ -311,4 +311,9 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         self.assertIn("const WARM", lab)
         self.assertIn("WARM-UP: pre-listing", lab)
         self.assertIn("honored Retry-After", lab)
+        # the honest-escalation handling: a vanished first entry re-lists the
+        # title and judges the honest state; the ladder is the translation
+        # deadline (real gtx runs take minutes on the runner)
+        self.assertIn("first entry vanished (404)", lab)
+        self.assertIn("40000, 50000", lab)
         self.assertIn("DEAD first entry", lab)

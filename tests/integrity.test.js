@@ -124,7 +124,13 @@ test('resumeTranslationJob: an empty answer fails honestly, never ships English'
     // the final state must be an HONEST error — cue 5 stayed empty after retry
     const { getJob } = await import('../worker/src/pipeline.js');
     const job = await getJob(env, 'movie:tt9990001:0:0');
-    check('the job FAILED honestly (provider-failed)', job && job.status === 'error' && job.errorCode === 'provider-failed', JSON.stringify(job && { s: job.status, c: job.errorCode }));
+    // This scenario fails at the PROVIDER level (aggregated failover error —
+    // 'missing lines', a batch/answer defect) → the v5.1 FIRST-strike
+    // contract holds: provider-failed, listed, 60 s retry. The IMMEDIATE
+    // no-translation escalation applies to the other live class: a
+    // 'validator: …' INTEGRITY REFUSAL (content-deterministic echo) — pinned
+    // by the no-translation state test below and proven by the preview gate.
+    check('the job FAILED honestly (provider-failed, first strike)', job && job.status === 'error' && job.errorCode === 'provider-failed', JSON.stringify(job && { s: job.status, c: job.errorCode }));
     check('the error names the honest refusal (leakage or missing lines)', /empty or untranslated|English leakage|missing lines/i.test(job && job.error || ''), job && job.error);
     check('the base gemini ran + one integrity retry ran', geminiCalls >= 2, geminiCalls);
     // and NOTHING was published under the si token
