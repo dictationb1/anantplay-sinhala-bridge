@@ -109,6 +109,24 @@ jobs:
             echo "OK — $p.patch applies to AnantPlay HEAD"
           done
 
+      # Gate — the disappearing-subtitles suite ALSO runs against the REAL app
+      # source (the offline half runs in run-all.js; this is the §6b half that
+      # asserts the renderer/DEFAULT-flag/reload invariants on PlayerActivity
+      # with the FULL patch stack applied). Skipped sections are not enough:
+      # with ANANTPLAY_SRC set, a missing §6b assertion fails the job.
+      - name: Disappearing-subs suite against AnantPlay HEAD (full patch stack)
+        run: |
+          set -e
+          cd /tmp/anantplay
+          rm -f assets/NotoSansTamil-Regular.ttf assets/NotoSansTamil-OFL.txt
+          mkdir -p jni/arm64-v8a jni/armeabi-v7a jni/x86_64
+          for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch; do
+            git apply --check "$p"
+            git apply "$p"
+          done
+          cd "$GITHUB_WORKSPACE"
+          ANANTPLAY_SRC=/tmp/anantplay node tests/disappearing_subs.test.js
+
       # No Cloudflare credentials are needed: --dry-run only builds the bundle, validates
       # wrangler.toml ([assets] + SUBS_KV) and exits before any API call. On failure the
       # captured output is surfaced as a check annotation so the real error is visible.

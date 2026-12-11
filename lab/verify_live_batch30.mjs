@@ -18,21 +18,38 @@
  * Usage:
  *   LIVE_ORIGIN=https://<worker> node lab/verify_live_batch30.mjs
  *   # optional narrow re-run: BATCH_ONLY=tt0111161,tt0903747:1:2
+ *   # the full 45-title set (locked 30 + the owner's 15): BATCH_SET=45
+ *   # the AFTER gate (non-zero exit unless every title is 200-parseable
+ *   # Sinhala or an honest empty): GATE=1
  * Env:
  *   LIVE_ORIGIN  (default: the production bridge)
  *   OUT_DIR      (default: evidence-live)
  *   BATCH_POLL_MS  pause between the initial listing fetch and re-fetch (default 15000)
+ *   BATCH_SET    30 (default) | 45
+ *   GATE         0 (default — measurement, always exits 0) | 1 (AFTER gate)
  *
- * Exit code is ALWAYS 0 when the evidence files were written — the BEFORE run is
- * a measurement of production, not a gate. The AFTER run is the gate.
+ * Exit code is 0 when the evidence files were written and GATE is off — the
+ * BEFORE run is a measurement of production, not a gate. With GATE=1 the exit
+ * code IS the gate: any dead 5xx first entry, stalled 202, listing error or
+ * wrong-episode file fails the run.
  */
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ACCEPT_ALL, PROD_ORIGIN, MIN_REAL_CUES } from './acceptance-titles.mjs';
+import { ACCEPT_ALL, ACCEPT_ALL45, PROD_ORIGIN, MIN_REAL_CUES } from './acceptance-titles.mjs';
 
 const ORIGIN = (process.env.LIVE_ORIGIN || PROD_ORIGIN).replace(/\/+$/, '');
 const OUT = process.env.OUT_DIR || 'evidence-live';
 const POLL_MS = Math.max(0, Number(process.env.BATCH_POLL_MS || 15000));
+// BATCH_SET=45 → the locked 30 + the owner's 15 extra titles (the full
+// 45-title reproduction). Default stays the locked 30 (live30.json/md).
+const SET = process.env.BATCH_SET === '45' ? 45 : 30;
+const TITLES = SET === 45 ? ACCEPT_ALL45 : ACCEPT_ALL;
+// GATE=1 → the AFTER run: exit non-zero unless EVERY title is either a
+// first-entry 200 that parses as Sinhala with >= MIN_REAL_CUES cues, or an
+// honest empty (no Sinhala entry at all). Dead 5xx / stalled 202 / a listing
+// error / a wrong-episode file anywhere fails the gate. Without GATE the run
+// is the BEFORE measurement and always exits 0 once the evidence is written.
+const GATE = process.env.GATE === '1';
 mkdirSync(OUT, { recursive: true });
 
 const UA = 'AnantPlaySI-AcceptanceLab/1.0 (+read-only acceptance measurement)';
@@ -133,7 +150,7 @@ async function probe(title) {
 }
 
 async function main() {
-  console.log('════ LIVE BEFORE — the locked 30-title list against ' + ORIGIN + ' ════');
+  console.log(`════ LIVE ${GATE ? 'AFTER GATE' : 'BEFORE'} — the ${SET}-title list against ${ORIGIN} ════`);
   const m = await getText(ORIGIN + '/manifest.json');
   if (m.status === 200) {
     try { manifest = JSON.parse(m.body); } catch (e) { manifest = { _raw: m.body.slice(0, 200) }; }
@@ -143,15 +160,19 @@ async function main() {
   console.log('manifest version:', manifest && manifest.version, '| health:', health && health.version, health && health.status);
 
   const only = (process.env.BATCH_ONLY || '').split(',').map((s) => s.trim()).filter(Boolean);
-  const list = only.length ? ACCEPT_ALL.filter((t) => only.includes(t.imdb) || only.includes(t.idSeg)) : ACCEPT_ALL;
+  const list = only.length ? TITLES.filter((t) => only.includes(t.imdb) || only.includes(t.idSeg)) : TITLES;
   for (const t of list) await probe(t);
 
   const firstOk = results.filter((r) => r.firstHttp === 200 && r.firstSinhala && r.firstCues >= MIN_REAL_CUES);
   const anyOk = results.filter((r) => r.anyOk);
   const noneOk = results.filter((r) => !r.anyOk);
+  const honestEmpty = results.filter((r) => r.listingStatus === 200 && r.sinCount === 0);
+  const prefix = 'live' + SET;
   const report = {
     generatedAt: new Date().toISOString(),
     origin: ORIGIN,
+    set: SET,
+    gate: GATE,
     manifestVersion: manifest && manifest.version,
     healthVersion: health && health.version,
     summary: {
@@ -159,6 +180,7 @@ async function main() {
       firstSinhalaEntryOk: `${firstOk.length}/${results.length}`,
       anyEntryOk: `${anyOk.length}/${results.length}`,
       noneOk: `${noneOk.length}/${results.length}`,
+      honestEmpty: `${honestEmpty.length}/${results.length}`,
       firstEntryProblem5xx: results.filter((r) => r.firstHttp >= 500).length,
       firstEntry202: results.filter((r) => r.firstHttp === 202).length,
       titlesWithWrongEpisodeFiles: results.filter((r) => r.wrongEpisode.length).map((r) => r.name),
@@ -166,11 +188,11 @@ async function main() {
     },
     results,
   };
-  writeFileSync(join(OUT, 'live30.json'), JSON.stringify(report, null, 1));
+  writeFileSync(join(OUT, prefix + '.json'), JSON.stringify(report, null, 1));
   const md = [];
-  md.push('# LIVE BEFORE — the locked 30 titles against production ' + ORIGIN);
+  md.push(`# LIVE ${GATE ? 'AFTER (gated)' : 'BEFORE'} — the ${SET === 45 ? 'locked 30 + owner 15 (45 titles)' : 'locked 30 titles'} against ${ORIGIN}`);
   md.push('');
-  md.push(`manifest version **${report.manifestVersion}** · health **${report.healthVersion}** · measured ${report.generatedAt} (read-only GETs).`);
+  md.push(`manifest version **${report.manifestVersion}** · health **${report.healthVersion}** · measured ${report.generatedAt} (${GATE ? 'gated AFTER run' : 'read-only GETs'}).`);
   md.push('');
   md.push('| # | title | listing | sin entries | 1st entry | 1st HTTP | 1st cues | 1st Sinhala | any OK |');
   md.push('|---|---|---|---|---|---|---|---|---|');
@@ -178,16 +200,36 @@ async function main() {
     md.push(`| ${i + 1} | ${r.name} | ${r.listingStatus} | ${r.sinCount} | ${(r.downloads[0] && r.downloads[0].fileName || '—').slice(0, 40)} | ${r.firstHttp ?? '—'} | ${r.firstCues} | ${r.firstSinhala ? 'yes' : 'no'} | ${r.anyOk ? 'yes' : 'no'} |`);
   });
   md.push('');
-  md.push(`**first Sinhala entry OK: ${firstOk.length}/${results.length} · any OK: ${anyOk.length}/${results.length} · none working: ${noneOk.length}/${results.length}**`);
+  md.push(`**first Sinhala entry OK: ${firstOk.length}/${results.length} · any OK: ${anyOk.length}/${results.length} · none working: ${noneOk.length}/${results.length} · honest empty: ${honestEmpty.length}/${results.length}**`);
   md.push('');
   const bad = results.filter((r) => r.wrongEpisode.length);
   md.push('wrong-episode files: ' + (bad.length ? bad.map((r) => r.name + ' [' + r.wrongEpisode.join('; ') + ']').join(' · ') : 'none observed'));
   const dup = results.filter((r) => r.duplicateReleases.length);
   md.push('');
   md.push('duplicate releases: ' + (dup.length ? dup.map((r) => r.name).join(' · ') : 'none observed'));
-  writeFileSync(join(OUT, 'live30.md'), md.join('\n'));
+  writeFileSync(join(OUT, prefix + '.md'), md.join('\n'));
   console.log('\n' + md.slice(md.length - 6).join('\n'));
-  console.log(`\nwrote ${OUT}/live30.json + live30.md`);
+  console.log(`\nwrote ${OUT}/${prefix}.json + ${prefix}.md`);
+
+  // ── the AFTER gate ────────────────────────────────────────────────────────
+  if (GATE) {
+    const failures = [];
+    for (const r of results) {
+      if (r.listingStatus !== 200) { failures.push(`${r.name}: listing HTTP ${r.listingStatus}`); continue; }
+      if (r.wrongEpisode.length) failures.push(`${r.name}: wrong-episode file listed [${r.wrongEpisode.join('; ')}]`);
+      if (r.sinCount === 0) continue;                       // honest empty — a PASS
+      if (r.firstHttp === null) { failures.push(`${r.name}: ${r.sinCount} Sinhala entries but no first download attempted`); continue; }
+      if (r.firstHttp === 200 && r.firstSinhala && r.firstCues >= MIN_REAL_CUES) continue; // the gate
+      if (r.firstHttp === 202) { failures.push(`${r.name}: STALLED 202 past the player's retry budget (translation deadline)`); continue; }
+      if (r.firstHttp >= 500) { failures.push(`${r.name}: DEAD first entry HTTP ${r.firstHttp}`); continue; }
+      failures.push(`${r.name}: first entry HTTP ${r.firstHttp} not a parseable Sinhala 200 (cues=${r.firstCues} sinhala=${r.firstSinhala})`);
+    }
+    const verdict = failures.length === 0;
+    console.log(`\n════ AFTER GATE (${SET} titles): ${verdict ? 'PASS' : 'FAIL — ' + failures.length + ' title(s)'} ════`);
+    for (const f of failures) console.log('  ✗ ' + f);
+    writeFileSync(join(OUT, prefix + '-gate.json'), JSON.stringify({ verdict, failures, summary: report.summary }, null, 1));
+    if (!verdict) process.exit(1);
+  }
 }
 
-main().catch((e) => { console.error('LIVE BATCH CRASHED:', e); process.exit(0); });
+main().catch((e) => { console.error('LIVE BATCH CRASHED:', e); process.exit(GATE ? 1 : 0); });

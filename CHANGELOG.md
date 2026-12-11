@@ -35,6 +35,40 @@ v5.1.0 or v5.2.0 inconsistently); `VERSIONING.md` defines what the numbers mean.
 The historical release reports under `docs/RELEASE_REPORT_*.md` describe the tree
 as it shipped at that tag and are not rewritten.
 
+### Verification delivered with this branch (2026-12-11, zero-trust)
+
+- **BLOCKER fixed — `tests/fixtures/pack.zip`.** The uploaded candidate ZIP
+  omitted the fixture (Muse: 597 PASS / 2 FAIL, `worker.test` ENOENT). The
+  fixture is tracked again and byte-reproducible with
+  `node tests/fixtures/make-fixtures.mjs` (sha256
+  `b23e9806f4514b52fc0fe795ea7159c2074d197aa69f246b1805560bb517a864`);
+  `node tests/run-all.js` = **704 PASS / 0 FAIL** (19 files, pack.zip reads
+  included). The owner's two ZIPs are deleted from this branch; only
+  `tests/fixtures/pack.zip` remains a tracked archive.
+- **`tests/disappearing_subs.test.js` is now a real suite** (the evidence pack
+  claimed it as a spec in a ZIP that did not contain it): gap-SRT parse
+  survival, truncated-SRT honest demotion (never a parse-502), +2 s offset and
+  rate-1.0417 recovery, ±120 s intro-cut applied / 8-minute recap REFUSED
+  (an out-of-range shift is never applied), patch-07 static invariants, and a
+  §6b section that asserts the renderer/SELECTION_FLAG_DEFAULT/reload
+  invariants on the REAL `PlayerActivity` with the full pr-patch stack — run
+  in both CI workflows with `ANANTPLAY_SRC` set (a skipped §6b in CI fails).
+- **45-title BEFORE/AFTER gates in CI.** `lab/acceptance-titles.mjs` now
+  carries `EXTRA_15` (the owner's 15 ids, recorded not invented) and
+  `ACCEPT_ALL45`; `lab/verify_live_batch30.mjs` gained `BATCH_SET=45` and
+  `GATE=1` (dead 5xx / stalled 202 / listing error / wrong-episode ⇒ non-zero
+  exit). The `live-batch` job measures production read-only with all 45; the
+  new `preview-after` job boots the candidate as a local preview worker (real
+  workerd, local KV, zero deploy) and gates on first-entry 200-parseable
+  Sinhala or honest empty.
+- **Id verification (`lab/verify_tamil_ids.mjs`).** Every one of the owner's
+  15 extra ids is checked against the same sources the app's `Catalog.java`
+  reads (Cinemeta `/meta/…` + `/catalog/…/search=…`) and against the
+  production bridge's honesty: an id no catalog knows must get an empty
+  listing (never invented entries); a wrong id fails the gate with the
+  catalog's own id printed for the owner. App-side "no metadata" UX stays an
+  owner action until those ids are confirmed from the app catalog.
+
 ## v5.3.0 (the playback-failure overhaul) — 2026-12-09
 
 Built from a live zero-trust reproduction of the owner's 2026-12-09 report

@@ -6,7 +6,7 @@ name: arena-verify
 #   This repository's automation cannot download Actions artifacts or raw step
 #   logs (the blob host is unreachable from its network). A green badge alone
 #   is therefore NOT evidence. Every job below re-emits its measured results —
-#   the 30-title table, test counts, screenshot measurements, APK ABIs — as
+#   the 45-title table, test counts, screenshot measurements, APK ABIs — as
 #   `::notice`/`::error` annotations plus a check-run summary. Those travel on
 #   api.github.com, are readable from anywhere, and are append-only per run.
 #   The artifact uploads stay as the human-facing copy.
@@ -203,6 +203,38 @@ jobs:
           fi
           echo "::notice title=after-acceptance-green::${summary}"
 
+      # THE DISAPPEARING-SUBTITLES GATE: the same suite that runs offline in
+      # run-all.js gets the REAL AnantPlay PlayerActivity here — cloned at the
+      # recorded HEAD, patched with the full pr-patch stack, then asserted
+      # (renderer visibility, SELECTION_FLAG_DEFAULT, reload re-enable, the
+      # patch-07 fallback chain). ANANTPLAY_SRC is mandatory in CI: without a
+      # checkout the §6b section reports SKIPPED and this step fails loudly.
+      - name: Disappearing-subs suite against the real AnantPlay source (patched)
+        run: |
+          set -e
+          git clone --quiet https://github.com/AnantPlay/android.git "$RUNNER_TEMP/app"
+          cd "$RUNNER_TEMP/app"
+          git checkout --quiet "$ANANTPLAY_HEAD"
+          rm -f assets/NotoSansTamil-Regular.ttf assets/NotoSansTamil-OFL.txt
+          mkdir -p jni/arm64-v8a jni/armeabi-v7a jni/x86_64
+          LOG="$GITHUB_WORKSPACE/patch-apply-disappearing.log"
+          : > "$LOG"
+          for p in "$GITHUB_WORKSPACE"/pr-patch/0*.patch; do
+            echo "=== $(basename "$p") ===" >> "$LOG"
+            git apply --check "$p" || { echo "::error title=disappearing-patch::$(basename "$p") does not apply on the stack"; exit 1; }
+            git apply "$p" || { echo "::error title=disappearing-patch::$(basename "$p") failed to apply"; exit 1; }
+          done
+          cd "$GITHUB_WORKSPACE"
+          set +e
+          ANANTPLAY_SRC="$RUNNER_TEMP/app" node tests/disappearing_subs.test.js 2>&1 | tee disappearing.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=disappearing-subs::$(grep -aE '✗|THREW' disappearing.log | head -10 | tr '\n' '|' | cut -c1-1400)"
+            exit "$rc"
+          fi
+          echo "::notice title=disappearing-subs-green::$(tail -1 disappearing.log) — PlayerActivity at $ANANTPLAY_HEAD with the full pr-patch stack"
+
       - name: Upload logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -217,15 +249,17 @@ jobs:
             lab-v41.log
             lab-v5.log
             lab-v53.log
+            disappearing.log
+            patch-apply-disappearing.log
           if-no-files-found: ignore
           retention-days: 14
 
   # ───────────────────────────────────────────────────────────────────────────
-  # 2. LIVE BEFORE: the LOCKED 30 titles against production v5.2.1 (read-only)
+  # 2. LIVE BEFORE: the 45 titles (locked 30 + owner 15) against production (read-only)
   #    plus production preview/live assertions. Measures, never gates.
   # ───────────────────────────────────────────────────────────────────────────
   live-batch:
-    name: live production 30-title batch (BEFORE, read-only)
+    name: live production 45-title batch (BEFORE, read-only)
     runs-on: ubuntu-latest
     timeout-minutes: 45
     needs: bridge-tests
@@ -245,28 +279,29 @@ jobs:
           h=$(node -e "console.log(require('./health.json').version)" 2>/dev/null || echo '?')
           echo "::notice title=production-now::manifest=$(echo $v) health=$(echo $h)"
           # This job MEASURES production; it must not pass silently if production
-          # is unreachable. It does NOT fail on the version being 5.2.1 — that is
-          # the point of the BEFORE run.
+          # is unreachable. It does NOT fail on the version reported — that is
+          # the point of the BEFORE run (production is the pre-fix worker).
 
-      - name: Run the locked 30-title LIVE batch (first sin entry + any entry)
+      - name: Run the 45-title LIVE batch (locked 30 + owner 15, first sin entry + any entry)
         env:
           OUT_DIR: evidence-live
           BATCH_POLL_MS: '15000'
+          BATCH_SET: '45'
         run: |
           set +e
-          node lab/verify_live_batch30.mjs 2>&1 | tee live30.log
-          rc=$?
+          node lab/verify_live_batch30.mjs 2>&1 | tee live45.log
+          rc=${PIPESTATUS[0]}
           set -e
           echo "lab exit=$rc (the BEFORE run measures; it does not gate)"
-          test -s evidence-live/live30.md || { echo "::error title=live-batch::no evidence written"; exit 1; }
+          test -s evidence-live/live45.md || { echo "::error title=live-batch::no evidence written"; exit 1; }
           # the headline
-          echo "::notice title=live-before-summary::$(grep -aE 'first Sinhala entry OK|none working' live30.log | tr '\n' '|' | cut -c1-900)"
+          echo "::notice title=live-before-summary::$(grep -aE 'first Sinhala entry OK|none working|honest empty' live45.log | tr '\n' '|' | cut -c1-900)"
           # THE PER-TITLE TABLE, one compact line, published as its own notice so
-          # the measured 30-title result is readable from api.github.com (the
+          # the measured 45-title result is readable from api.github.com (the
           # artifact PNG/MD blobs are not reachable from the repository's
           # automation). Format per title: n name=listing:sin:firstHttp:cues[!sinhala][*>1poll]
           line=$(node -e '
-            const r = require("./evidence-live/live30.json");
+            const r = require("./evidence-live/live45.json");
             const out = r.results.map((x, i) => {
               const d = x.downloads[0] || {};
               return (i + 1) + ":" + x.name.replace(/[|,]/g, "/") + "=" + x.listingStatus + ":" + x.sinCount + ":" + (x.firstHttp ?? "-") + ":" + (x.firstCues || 0) + (x.firstSinhala ? "S" : "") + (x.anyOk ? "" : "x");
@@ -274,7 +309,25 @@ jobs:
             console.log(out.join(" | "));
           ')
           echo "::notice title=live-before-titles::${line:0:30000}"
-          echo "::notice title=live-before-table-md::$(sed -n "1,12p" evidence-live/live30.md | tr "\n" "|" | cut -c1-3000)"
+          echo "::notice title=live-before-table-md::$(sed -n "1,12p" evidence-live/live45.md | tr "\n" "|" | cut -c1-3000)"
+
+      # The owner's 15 extra ids are verified against the SAME catalogs the app
+      # reads (Catalog.java → Cinemeta meta + catalog search) and against the
+      # production bridge's honesty (unknown id ⇒ empty listing, never invented
+      # entries). Hard gate on wrong identity / invented entries; the id-vs-app
+      # discrepancies are published as an annotation for the owner.
+      - name: Verify the owner's 15 extra ids (app catalog + bridge honesty)
+        run: |
+          set +e
+          node lab/verify_tamil_ids.mjs 2>&1 | tee tamil-ids.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          echo "::notice title=id-verify-summary::$(grep -aE 'OK ·|ID-|GATE' tamil-ids.log | tail -4 | tr '\n' '|' | cut -c1-1600)"
+          echo "::notice title=id-verify-titles::$(grep -aE 'tt[0-9]{7,}' tamil-ids.log | tr '\n' '|' | cut -c1-6000)"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=id-verify-failed::$(grep -aE 'GATE FAIL|ID-MISMATCH' tamil-ids.log | head -8 | tr '\n' '|' | cut -c1-1600)"
+          fi
+          exit $rc
 
       - name: Production preview + live assertions (read-only)
         run: |
@@ -290,9 +343,13 @@ jobs:
         if: always()
         run: |
           {
-            echo '## LIVE BEFORE — the locked 30 titles against production v5.2.1'
+            echo '## LIVE BEFORE — the 45 titles (locked 30 + owner 15) against production'
             echo
-            sed -n '1,60p' evidence-live/live30.md 2>/dev/null || echo '(no table produced)'
+            sed -n '1,60p' evidence-live/live45.md 2>/dev/null || echo '(no table produced)'
+            echo
+            echo '## id verification — the 15 extra ids against the app catalogs'
+            echo
+            sed -n '1,40p' evidence-ids/tamil-ids.md 2>/dev/null || echo '(no id table produced)'
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload live evidence
@@ -302,10 +359,111 @@ jobs:
           name: live-before-evidence
           path: |
             evidence-live/
-            live30.log
+            evidence-ids/
+            live45.log
+            tamil-ids.log
             live-production.log
             manifest.json
             health.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # 2b. AFTER: the v5.3.1 candidate running as a LOCAL preview worker (real
+  #     workerd, local simulated KV, [ai] stripped, REAL upstream internet)
+  #     judged by the SAME 45-title gate. Nothing is deployed anywhere: this
+  #     job boots `wrangler dev` on the runner and measures it, then tears it
+  #     down. GATE=1 makes the exit code the acceptance criterion: every title
+  #     must answer a first Sinhala entry that is HTTP 200 + parseable Sinhala
+  #     (>= 3 cues) inside the player's retry budget, OR an honest empty
+  #     listing — dead 5xx, stalled 202, listing errors and wrong-episode
+  #     files all fail the job.
+  # ───────────────────────────────────────────────────────────────────────────
+  preview-after:
+    name: preview worker (real upstreams) — 45-title AFTER gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    needs: bridge-tests
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install (locked)
+        run: npm ci --no-audit --no-fund
+
+      - name: Boot the v5.3.1 preview worker (real workerd, local KV, zero deploy)
+        env:
+          CI: 'true'
+        run: |
+          set -e
+          node -e "import('./lab/lab-config.mjs').then(m => console.log('lab config:', m.writeLabConfig(process.cwd())))"
+          rm -rf .wrangler/state
+          ./node_modules/.bin/wrangler dev --config wrangler.lab.toml --port 8888 --ip 127.0.0.1 > preview-worker.log 2>&1 &
+          echo $! > preview.pid
+          up=""
+          for i in $(seq 1 120); do
+            if curl -fsS --max-time 3 http://127.0.0.1:8888/health > preview-health.json 2>/dev/null; then up=1; break; fi
+            sleep 1
+          done
+          if [ -z "$up" ]; then
+            echo "::error title=preview-boot::wrangler dev never became healthy"
+            tail -60 preview-worker.log
+            kill $(cat preview.pid) 2>/dev/null || true
+            exit 1
+          fi
+          v=$(node -e "console.log(require('./preview-health.json').version || '?')")
+          test "$v" = "5.3.1" || {
+            echo "::error title=preview-version::preview reports version $v, expected 5.3.1 (version/cache gate)"
+            kill $(cat preview.pid) 2>/dev/null || true
+            exit 1
+          }
+          echo "::notice title=preview-up::preview worker healthy — version $v, $(node -e "const h=require('./preview-health.json'); console.log((h.sources||[]).length + ' sources, storage=' + h.storage)")"
+
+      - name: 45-title AFTER gate (first entry 200-parseable Sinhala or honest empty)
+        env:
+          CI: 'true'
+        run: |
+          set +e
+          LIVE_ORIGIN=http://127.0.0.1:8888 BATCH_SET=45 GATE=1 BATCH_POLL_MS=15000 OUT_DIR=evidence-after \
+            node lab/verify_live_batch30.mjs 2>&1 | tee after45.log
+          rc=${PIPESTATUS[0]}
+          set -e
+          line=$(node -e '
+            const r = require("./evidence-after/live45.json");
+            const out = r.results.map((x, i) => (i + 1) + ":" + x.name.replace(/[|,]/g, "/") + "=" + x.listingStatus + ":" + x.sinCount + ":" + (x.firstHttp ?? "-") + ":" + (x.firstCues || 0) + (x.firstSinhala ? "S" : "") + (x.anyOk ? "" : "x"));
+            console.log(out.join(" | "));
+          ' 2>/dev/null)
+          echo "::notice title=after-titles::${line:0:30000}"
+          echo "::notice title=after-batch-summary::$(grep -aE 'first Sinhala entry OK|honest empty|AFTER GATE' after45.log | tr '\n' '|' | cut -c1-1200)"
+          if [ "$rc" -ne 0 ]; then
+            echo "::error title=after-gate-failed::$(grep -aE '✗|STALLED|DEAD|GATE FAIL' after45.log | head -24 | tr '\n' '|' | cut -c1-2400)"
+          fi
+          exit $rc
+
+      - name: Tear down the preview worker + publish the AFTER table
+        if: always()
+        run: |
+          kill $(cat preview.pid) 2>/dev/null || true
+          {
+            echo '## AFTER — the v5.3.1 candidate preview worker, 45 titles'
+            echo
+            sed -n '1,60p' evidence-after/live45.md 2>/dev/null || echo '(no table produced)'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload AFTER evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: after-45-evidence
+          path: |
+            evidence-after/
+            after45.log
+            preview-worker.log
+            preview-health.json
           if-no-files-found: warn
           retention-days: 14
 

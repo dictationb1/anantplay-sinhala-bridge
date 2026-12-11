@@ -65,6 +65,33 @@ export const ACCEPT_ALL = [
   ...ACCEPT_ANIME.map((t) => ({ ...t, type: 'series', idSeg: `${t.imdb}:${t.season}:${t.episode}` })),
 ];
 
+/** The owner's 15 extra titles (Tamil/old) — the second half of the 45-title
+ *  reproduction. The ids are the ones the owner's live evidence measured
+ *  (before_live_v530.json, 2026-12-11); they are RECORDED here, not invented:
+ *  the Tamil-id verification job (lab/verify_tamil_ids.mjs) re-checks each one
+ *  against the app's own metadata sources (Cinemeta + the TMDB addon, the two
+ *  catalogs Catalog.java reads) and publishes the result as an annotation. */
+export const EXTRA_15 = [
+  { name: 'Ramayana: Rise of a Legend', imdb: 'tt26311801' },
+  { name: 'Jailer', imdb: 'tt26993890' },
+  { name: 'Leo', imdb: 'tt21256018' },
+  { name: '96', imdb: 'tt7522326' },
+  { name: 'Vikram', imdb: 'tt8615690' },
+  { name: 'Ponniyin Selvan', imdb: 'tt10733694' },
+  { name: 'Oldboy', imdb: 'tt0364569' },
+  { name: 'Casablanca', imdb: 'tt0034583' },
+  { name: 'Amelie', imdb: 'tt0211915' },
+  { name: 'City of God', imdb: 'tt0317248' },
+  { name: 'Spirited Away', imdb: 'tt0245429' },
+  { name: 'Your Name', imdb: 'tt5311514' },
+  { name: 'Whiplash', imdb: 'tt2582802' },
+  { name: 'Seven Samurai', imdb: 'tt0049997' },
+  { name: 'Coco', imdb: 'tt2380307' },
+].map((t) => ({ ...t, year: 0, type: 'movie', idSeg: t.imdb }));
+
+/** All 45 (the locked 30 + the owner's 15), in report order. */
+export const ACCEPT_ALL45 = [...ACCEPT_ALL, ...EXTRA_15];
+
 /** The production bridge (read-only GETs only). */
 export const PROD_ORIGIN = 'https://anantplay-si-subs-bridge.techworldlk.workers.dev';
 
