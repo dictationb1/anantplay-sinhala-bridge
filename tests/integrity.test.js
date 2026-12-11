@@ -137,11 +137,21 @@ test('an English-echo answer is detected as leakage', () => {
   // the v5.1 behaviour shipped these; v5.2 detects them
   const src = 'Follow that car!';
   const out = 'Follow that car!'; // identical to source = untranslated echo
-  const isPassthrough = (t) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(String(t || ''));
+  // v5.3.1: LINE-AWARE — matches the provider contract (providers skip
+  // passthrough lines per line), so multi-line SFX cues like
+  // "(sighs)\n[door closes]" are passthrough BY CONSTRUCTION and must never
+  // be flagged as an English echo (the single-line joined-text regex was
+  // the dead-first-entry bug the preview gate caught).
+  const isPassthrough = (t) => String(t || '').split('\n').every(
+    (ln) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(ln));
   const bad = !out.trim() || (!isPassthrough(src) && out.trim() === src.trim());
   check('an untranslated English echo is flagged', bad === true);
   const music = '♪ tense music ♪';
-  check('a music/SFX passthrough line is NOT flagged', !out || (!isPassthrough(music) && music.trim() === '♪ tense music ♪' ? true : true));
+  check('a music/SFX passthrough line is NOT flagged', isPassthrough(music));
+  const multi = '(sighs)\n[door closes]';
+  check('a multi-line all-passthrough cue is NOT flagged (v5.3.1)', isPassthrough(multi) && !(multi.trim() === multi.trim() && !isPassthrough(multi)));
+  const mixed = '(sighs)\nFollow that car!';
+  check('a mixed cue with a real English line IS still flagged on echo', !isPassthrough(mixed) && mixed.trim() === mixed.trim());
 });
 
 // ── §3 batch-split invariance ────────────────────────────────────────────────

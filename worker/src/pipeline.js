@@ -1284,7 +1284,17 @@ async function resumeTranslationJob(env, jobId) {
     // HONESTLY (provider-failed) instead of publishing a corrupted file.
     const lang = job.lang || DEFAULT_LANG;
     const langInfo = langOf(lang);
-    const isPassthrough = (t) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(String(t || ''));
+    // v5.3.1 LINE-AWARE passthrough: the providers decide PER LINE what to
+    // send (their PASSTHROUGH_RE never sends ♪ / [SFX] / (directions) lines),
+    // so a cue whose lines are ALL passthrough — e.g. "(sighs)\n[door closes]"
+    // — comes back byte-identical BY CONSTRUCTION. The old single-line regex
+    // ran against the JOINED text, missed multi-line SFX cues, flagged them as
+    // English echoes, retried them into the same answer and honestly-refused
+    // the whole job (live-proven in the v5.3.1 preview gate: provider-failed
+    // dead first entries on dialogue-heavy titles). One cue = every line
+    // passthrough, exactly matching the provider contract.
+    const isPassthrough = (t) => String(t || '').split('\n').every(
+      (ln) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(ln));
     const badIdx = [];
     for (let i = 0; i < enCues.length; i++) {
       const src = enCues[i].lines.join('\n');
@@ -1308,7 +1318,11 @@ async function resumeTranslationJob(env, jobId) {
         return !out.trim() || (!isPassthrough(src) && out.trim() === src.trim());
       });
       if (stillBad.length) {
-        throw new Error('validator: ' + stillBad.length + ' cues came back empty or untranslated (English leakage) after a retry — refusing to publish a corrupted file');
+        // carry the first refused cue sources (evidence for the gate
+        // annotations — WHY this file can never pass, beyond the count)
+        const sample = stillBad.slice(0, 3).map((i) =>
+          JSON.stringify(String(enCues[i].lines.join(' / ')).slice(0, 60))).join(', ');
+        throw new Error('validator: ' + stillBad.length + ' cues came back empty or untranslated (English leakage) after a retry — refusing to publish a corrupted file [first bad cue: ' + sample + ']');
       }
     }
     // duplicate-loop detector: an LLM repeating ONE answer across many cues
