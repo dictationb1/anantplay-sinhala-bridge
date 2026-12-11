@@ -1106,6 +1106,14 @@ async function ensureSubtitleJob(env, ctx, params) {
         pivotAi: !!chosen.ai, sourceTiming: timingNote,
         gen,
       };
+  // v5.3.1 CONSECUTIVE-FAILURE CARRY-FORWARD: a re-run after a STALE error
+  // builds a clean job (status/error reset by design) — but the failCount
+  // must survive it, or every retry looks like a "first failure" and the
+  // no-translation escalation can never fire (live-proven: the preview gate
+  // re-ran all 16 titles yet every one stayed at provider-failed).
+  if (!resumed && existing && existing.status === 'error' && Number(existing.failCount) > 0) {
+    job.failCount = Number(existing.failCount);
+  }
   job.lang = lang;
   job.register = register;
   job.sourceLang = sourceLang;   // v5 pivot: en | hi | ta/si | es | fr | ko | ja
