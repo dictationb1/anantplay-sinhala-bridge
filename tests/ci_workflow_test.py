@@ -315,5 +315,5 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         # title and judges the honest state; the ladder is the translation
         # deadline (real gtx runs take minutes on the runner)
         self.assertIn("first entry vanished (404)", lab)
-        self.assertIn("40000, 50000", lab)
+        self.assertIn("GATE ? [0, 10000, 15000, 30000, 40000, 50000]", lab)  # BEFORE keeps its published ~36 s budget
         self.assertIn("DEAD first entry", lab)

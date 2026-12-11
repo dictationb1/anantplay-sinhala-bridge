@@ -144,12 +144,14 @@ async function probe(title) {
     const first = row.entries[0];
     let d = await getText(first.url);
     let polls = 0;
-    // v5.3.1 translation deadline: real gtx runs on a full movie take
-    // MINUTES (not seconds) on the runner — the ladder now spans ~145 s so a
+    // v5.3.1 translation deadline (GATE only): real gtx runs on a full movie
+    // take MINUTES on the runner — the gated ladder spans ~145 s so a
     // slow-but-successful translation can finish inside the gate, matching
-    // the AnantPlay poll-until-done protocol ('translation deadline' in the
-    // acceptance spec). Only titles still answering 202 ever wait this out.
-    const windows = [0, 10000, 15000, 30000, 40000, 50000];
+    // the AnantPlay poll-until-done protocol. The BEFORE measurement KEEPS the
+    // original ~36 s budget: its published tables were produced with it, and
+    // production's many 202-stalled titles would otherwise blow the job
+    // timeout (19 stalls × 145 s > 45 min). Only 202 answers ever wait.
+    const windows = GATE ? [0, 10000, 15000, 30000, 40000, 50000] : [0, 10000, 25000];
     const poll202 = async () => {
       while (d.status === 202 && polls < windows.length) {
         await sleep(windows[polls] || 1000);
