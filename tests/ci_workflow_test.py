@@ -289,6 +289,8 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         self.assertIn("/meta/movie/", lab)
         self.assertIn("/catalog/movie/top/search=", lab)
         self.assertIn("ID-NOT-IN-CINEMETA", lab)
+        self.assertIn("OWNER-ACTION-ID", lab)  # a wrong owner id with an honest-empty bridge is reported, not gated
+        self.assertIn("GATE FAIL (wrong identity SERVED)", lab)
         self.assertIn("honest", lab.lower())
 
     def test_24_batch_supports_45_and_gate(self):

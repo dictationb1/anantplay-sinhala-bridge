@@ -444,6 +444,21 @@ jobs:
           fi
           exit $rc
 
+      # Root-cause anything the gate reported: the failing /sub/ response
+      # BODIES (the bridge's own error text), the worker's /api/diag ring +
+      # dry per-source probe, and DIRECT runner-egress probes (OpenSubtitles
+      # search + a real file download with the browser UA vs the legacy UA,
+      # Cinemeta, keyless gtx). Non-gating: this diagnoses, the gate decided.
+      - name: Diagnostics for the AFTER gate (root cause, published as annotations)
+        if: always()
+        run: |
+          set +e
+          node lab/preview_diag.mjs http://127.0.0.1:8888 evidence-after/live45.json 2>&1 | tee preview-diag.log
+          echo "::notice title=preview-diag::$(grep -aE 'EGRESS-BODY|DIAG |PROBE ' preview-diag.log | tr '\n' '|' | cut -c1-6000)"
+          echo "::notice title=preview-egress::$(grep -aE 'EGRESS ' preview-diag.log | tr '\n' '|' | cut -c1-4000)"
+          echo "::notice title=preview-worker-log::$(grep -aiE 'error|failed|502' preview-worker.log | tail -30 | tr '\n' '|' | cut -c1-4000)"
+          exit 0
+
       - name: Tear down the preview worker + publish the AFTER table
         if: always()
         run: |
@@ -463,6 +478,7 @@ jobs:
             evidence-after/
             after45.log
             preview-worker.log
+            preview-diag.log
             preview-health.json
           if-no-files-found: warn
           retention-days: 14

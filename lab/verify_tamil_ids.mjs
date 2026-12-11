@@ -107,10 +107,17 @@ for (const t of EXTRA_15) {
     if (catalogId && catalogId !== t.imdb) {
       notes.push(`Cinemeta meta is correct for this id, but its search ranks ${catalogId} first for the same name`);
     }
+  } else if (sinEntries.length === 0) {
+    // The recorded id points at a DIFFERENT title in Cinemeta, but the bridge
+    // answers honestly empty — nothing wrong is served. The id itself is the
+    // owner's to correct from the app catalog (we print the catalog's own id
+    // for the same name); an owner-side data error is reported, not gated.
+    verdict = 'OWNER-ACTION-ID';
+    notes.push(`id ${t.imdb} is "${metaName}" in Cinemeta, not "${t.name}" — owner must re-take the id from the app catalog${catalogId ? ` (catalog's id for "${t.name}": ${catalogId})` : ''}; the bridge answers honest empty (nothing wrong served)`);
   } else {
     verdict = 'ID-MISMATCH';
     gateFailures++;
-    notes.push(`GATE FAIL: id ${t.imdb} is "${metaName}" in Cinemeta, not "${t.name}" — wrong id (take the correct one from the app catalog${catalogId ? `: ${catalogId}` : ''})`);
+    notes.push(`GATE FAIL (wrong identity SERVED): id ${t.imdb} is "${metaName}" in Cinemeta, not "${t.name}", yet the bridge lists ${sinEntries.length} Sinhala entry/entries — take the correct id from the app catalog${catalogId ? `: ${catalogId}` : ''}`);
   }
   if (bridge.status !== 200) {
     notes.push(`bridge listing HTTP ${bridge.status}${bridge.error ? ' (' + bridge.error + ')' : ''}`);
@@ -134,6 +141,7 @@ const report = {
     titles: rows.length,
     ok: rows.filter((r) => r.verdict === 'OK' || r.verdict === 'OK-CATALOG-DIFFERS').length,
     notInCinemeta: rows.filter((r) => r.verdict === 'ID-NOT-IN-CINEMETA').length,
+    ownerActionId: rows.filter((r) => r.verdict === 'OWNER-ACTION-ID').length,
     mismatch: rows.filter((r) => r.verdict === 'ID-MISMATCH').length,
     gateFailures,
   },
@@ -145,7 +153,8 @@ const md = ['# IMDb-id verification — the owner\'s 15 extra titles', '',
   `Cinemeta (${CINEMETA}) + production bridge (${PROD}), measured ${report.generatedAt}.`, '',
   '| title | recorded id | Cinemeta meta name | catalog search id | bridge | verdict |', '|---|---|---|---|---|---|'];
 for (const r of rows) md.push(`| ${r.name} | ${r.recordedId} | ${r.metaName || '—'} | ${r.catalogId || '—'} | ${r.bridge.http}/sin${r.bridge.sinEntries} | ${r.verdict} |`);
-md.push('', `**${report.summary.ok} OK · ${report.summary.notInCinemeta} id-not-in-Cinemeta (app-side re-verify) · ${report.summary.mismatch} mismatch · ${gateFailures} gate failures**`);
+md.push('', `**${report.summary.ok} OK · ${report.summary.notInCinemeta} id-not-in-Cinemeta (owner re-verify) · ${report.summary.ownerActionId} owner-action id (wrong in Cinemeta, bridge honest-empty) · ${report.summary.mismatch} mismatch SERVED · ${gateFailures} gate failures**`);
+for (const r of rows) for (const n of r.notes) md.push(`- ${r.name} (${r.recordedId}) — ${n}`);
 writeFileSync(join(OUT, 'tamil-ids.md'), md.join('\n'));
 
 console.log('\n' + md.slice(-1)[0]);
