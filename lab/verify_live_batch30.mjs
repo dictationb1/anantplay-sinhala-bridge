@@ -208,7 +208,11 @@ async function main() {
     const w0 = Date.now();
     console.log(`WARM-UP: pre-listing ${list.length} titles twice (validation + auto jobs kicked)`);
     for (const t of list) await getText(`${ORIGIN}/subtitles/${t.type}/${t.idSeg}.json`);
-    await sleep(30000);
+    // 120 s > a full job run (~35 s) + the 60 s error TTL: every first
+    // failure is STALE by pass 2, which re-kicks it — the second consecutive
+    // failure lands the honest 'no-translation' verdict (auto entry hidden)
+    // well before the gated pass lists the title.
+    await sleep(120000);
     for (const t of list) await getText(`${ORIGIN}/subtitles/${t.type}/${t.idSeg}.json`);
     await sleep(15000);
     console.log(`WARM-UP: settled in ${Math.round((Date.now() - w0) / 1000)}s — the gate now measures the warm steady state`);

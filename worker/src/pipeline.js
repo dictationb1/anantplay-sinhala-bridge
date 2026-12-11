@@ -352,21 +352,21 @@ async function putJob(env, job) {
   job.updatedAt = Date.now();
   job.schemaVer = SCHEMA_VER;
   const ttl = job.status === 'error'
-    ? (job.errorCode === 'no-source' ? NO_SOURCE_TTL_S : FAIL_TTL_S)
+    ? (job.errorCode === 'no-source' || job.errorCode === 'no-translation' ? NO_SOURCE_TTL_S : FAIL_TTL_S)
     : undefined;
   await kvPut(env, 'job:' + job.id, JSON.stringify(job), ttl);
 }
 
 /** v5.1: is a stored ERROR job still authoritative, or stale (auto-heal)?
  *  · any error job without the current schemaVer is a poisoned pre-bump entry → stale;
- *  · no-source: authoritative for 15 minutes only;
+ *  · no-source / no-translation: authoritative for 15 minutes only;
  *  · download-failed / provider-failed / anything else: 60 seconds. */
 function errorJobIsStale(job, now) {
   if (!job || job.status !== 'error') return false;
   const t = now || Date.now();
   if (!job.schemaVer || Number(job.schemaVer) < SCHEMA_VER) return true;
   const age = t - (job.updatedAt || 0);
-  return age > (job.errorCode === 'no-source' ? NO_SOURCE_TTL_MS : FAIL_TTL_MS);
+  return age > (job.errorCode === 'no-source' || job.errorCode === 'no-translation' ? NO_SOURCE_TTL_MS : FAIL_TTL_MS);
 }
 
 /**
@@ -1425,6 +1425,24 @@ async function resumeTranslationJob(env, jobId) {
     job.status = 'error';
     job.errorCode = 'provider-failed';
     job.error = String((e && e.message) || e).slice(0, 300);
+    // v5.3.1 HONEST ESCALATION (preview-gate live-proven): a translation that
+    // has now failed TWICE in a row is not a transient provider blip — this
+    // deployment's chain can never serve it (deterministic integrity
+    // refusals: gtx echoes proper nouns / invented terms the keyless chain
+    // never recovers, while a multi-provider production usually does). The
+    // second consecutive failure flips the verdict to 'no-translation': the
+    // auto entry disappears from listings for 15 min — a clean HONEST EMPTY
+    // instead of a permanent 502 first entry — then one more attempt cycle.
+    // The FIRST failure keeps the v5.1 contract exactly (listed, 60 s retry).
+    job.failCount = Number(job.failCount || 0) + 1;
+    if (job.failCount >= 2) {
+      job.errorCode = 'no-translation';
+      job.error = 'translation unavailable after ' + job.failCount + ' consecutive attempts — ' + job.error;
+      try {
+        recordEvent('job', jobId, 'escalate', 'no-translation', 0,
+          job.failCount + ' consecutive provider failures → honest no-translation verdict (auto entry hidden 15 min)');
+      } catch (err) { /* diag only */ }
+    }
     await putJob(env, job);
   } finally {
     clearInterval(heartbeat);

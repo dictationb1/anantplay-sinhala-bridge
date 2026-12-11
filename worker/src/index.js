@@ -286,7 +286,13 @@ async function listSubtitles(url, env, request, ctx, type, idSeg) {
   const jobStates = {};
   for (const langCode of ['si', 'ta']) {
     const job = await getJob(env, langJobIdOf(type, imdb, season, episode, langCode)).catch(() => null);
-    const isFreshNoSource = job && job.status === 'error' && job.errorCode === 'no-source' && !errorJobIsStale(job);
+    // v5.3.1: a fresh 'no-translation' (two consecutive provider failures —
+    // this chain can never serve the auto entry) is hidden exactly like
+    // no-source: no auto entry listed, no re-kick until it expires → the
+    // listing is a clean HONEST EMPTY instead of a permanent 502 first entry.
+    const isFreshNoSource = job && job.status === 'error'
+      && (job.errorCode === 'no-source' || job.errorCode === 'no-translation')
+      && !errorJobIsStale(job);
     jobStates[langCode] = isFreshNoSource ? 'no-source' : (job ? job.status : null);
   }
   // v5.3 (Owner Fix 5c — the honest no-source): when the ENTIRE combined fleet
@@ -854,14 +860,17 @@ async function handleRequest(request, env, ctx) {
           const code = String(job.errorCode || 'error');
           const msg = scrubSecrets(String(job.error || code)).slice(0, 300);
           recordEvent('job', jobId, 'error', code, 0, msg);
-          const status = code === 'no-source' ? 404 : (code === 'needs-key' ? 409 : 502);
+          const soft404 = code === 'no-source' || code === 'no-translation';
+          const status = soft404 ? 404 : (code === 'needs-key' ? 409 : 502);
           return json({
             ok: false, status: 'error', errorCode: code, jobId, lang: jobTok.lang,
             error: msg,
             hint: code === 'no-source'
               ? 're-request with ?fresh=1 to re-probe every source (this verdict auto-expires after 15 min)'
-              : 'this error auto-retries after 60 s — or re-request with ?fresh=1',
-          }, status, { 'Retry-After': code === 'no-source' ? '900' : '30' });
+              : code === 'no-translation'
+                ? 'no Sinhala translation is available for this title right now — re-request with ?fresh=1 to re-probe (this verdict auto-expires after 15 min)'
+                : 'this error auto-retries after 60 s — or re-request with ?fresh=1',
+          }, status, { 'Retry-After': soft404 ? '900' : '30' });
         }
         // v5.2 cost guard: a minted-token farm must not be able to trigger
         // unlimited translation ladders. Generous default (240/h) — a real

@@ -296,6 +296,59 @@ test('E2E: a two-speaker cue arrives intact in the published Sinhala .srt', asyn
   } finally { globalThis.fetch = origFetch; }
 });
 
+// ── §8 v5.3.1 honest 'no-translation' (the preview-gate escalation) ──────────
+// A translation that failed TWICE in a row flips the verdict: the auto entry
+// disappears from listings (clean honest empty) and /sub answers 404 with the
+// real code — instead of a permanent 502 first entry the player can never
+// get past (live-proven: deterministic gtx proper-noun echoes on the keyless
+// lab chain). The FIRST failure keeps the v5.1 contract (listed, 60 s retry).
+test('no-translation: fresh verdict hides the auto entry, /sub answers 404, 15-min TTL', async () => {
+  const { putJob, errorJobIsStale, v5JobToken, SCHEMA_VER, getJob } = await import('../worker/src/pipeline.js');
+  const map = new Map();
+  const lastPut = { opts: null };
+  const kv = {
+    async get(k) { return map.has(k) ? map.get(k) : null; },
+    async put(k, v, o) { map.set(k, v); lastPut.opts = o || null; },
+    async delete(k) { map.delete(k); },
+    _map: map,
+  };
+  const env = { SUBS_KV: kv };
+  await putJob(env, {
+    id: 'movie:tt0133093:0:0', type: 'movie', imdb: 'tt0133093', season: 0, episode: 0,
+    status: 'error', errorCode: 'no-translation', lang: 'si', schemaVer: SCHEMA_VER,
+    updatedAt: Date.now(), failCount: 2,
+    error: 'translation unavailable after 2 consecutive attempts — validator: 12 cues came back empty or untranslated (English leakage) after a retry',
+  });
+  check('putJob gives no-translation the 15-min verdict TTL', lastPut.opts && lastPut.opts.expirationTtl === 900, JSON.stringify(lastPut.opts));
+  check('a fresh no-translation is authoritative (not stale)', errorJobIsStale(await getJob(env, 'movie:tt0133093:0:0')) === false);
+  check('a 15-min-old no-translation expires (never forever)',
+    errorJobIsStale({ status: 'error', errorCode: 'no-translation', schemaVer: SCHEMA_VER, updatedAt: Date.now() - 15 * 60 * 1000 - 1000 }) === true);
+
+  const origFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.indexOf('v3-cinemeta.strem.io') >= 0) {
+      return new Response(JSON.stringify({ meta: { name: 'The Matrix', releaseInfo: '1999' } }), { status: 200 });
+    }
+    return new Response('', { status: 404 });
+  };
+  try {
+    const res = await handleRequest(new Request('https://bridge.example/subtitles/movie/tt0133093.json'), env);
+    const j = JSON.parse(await res.text());
+    const sin = (j.subtitles || []).filter((e) => e.lang === 'sin');
+    check('listing HTTP 200 with NO sin entry (clean honest empty)', res.status === 200 && sin.length === 0,
+      res.status + ' ' + JSON.stringify((j.subtitles || []).map((e) => e.lang + ':' + e.subtitleFileName)));
+
+    const tok = v5JobToken('movie', 'tt0133093', 0, 0, 'si');
+    const r2 = await handleRequest(new Request('https://bridge.example/sub/' + tok + '.srt'), env);
+    const j2 = await r2.json();
+    check('/sub for a no-translation job answers 404 (the entry is gone)', r2.status === 404, r2.status);
+    check('the real no-translation code + honest message ride the response',
+      j2.errorCode === 'no-translation' && /no Sinhala translation is available/.test(j2.hint || ''), JSON.stringify(j2).slice(0, 200));
+    check('Retry-After points at the 15-min verdict window', r2.headers.get('retry-after') === '900', r2.headers.get('retry-after'));
+  } finally { globalThis.fetch = origFetch; }
+});
+
 // runner
 for (const [name, fn] of queue) {
   try { await fn(); }
