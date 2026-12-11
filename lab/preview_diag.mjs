@@ -48,7 +48,7 @@ async function failingBodies() {
   if (!existsSync(EVIDENCE)) { line('EGRESS-BODY', `no evidence file at ${EVIDENCE}`); return; }
   let rows = [];
   try { rows = JSON.parse(readFileSync(EVIDENCE, 'utf8')).results || []; } catch (e) { line('EGRESS-BODY', 'unreadable evidence: ' + e.message); return; }
-  const failing = rows.filter((r) => r.firstHttp >= 500 && r.entries && r.entries.length).slice(0, 4);
+  const failing = rows.filter((r) => r.firstHttp >= 500 && r.entries && r.entries.length).slice(0, 20);
   for (const r of failing) {
     const url = r.entries[0].url;
     const d = await get(url, { headers: { 'User-Agent': UA } });

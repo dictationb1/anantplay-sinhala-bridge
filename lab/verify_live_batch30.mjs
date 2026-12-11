@@ -106,7 +106,7 @@ async function probe(title) {
   const row = {
     name: title.name, ident: title.idSeg, type: title.type, anime: !!title.anime,
     listingStatus: null, listingVersion: null, sinCount: 0, entries: [], downloads: [],
-    firstHttp: null, firstCues: 0, firstSinhala: false, anyOk: false,
+    firstHttp: null, firstCues: 0, firstSinhala: false, anyOk: false, firstError: null,
     wrongEpisode: [], duplicateReleases: [], notes: [],
   };
   const url = `${ORIGIN}/subtitles/${title.type}/${title.idSeg}.json`;
@@ -169,6 +169,10 @@ async function probe(title) {
     row.firstHttp = d.status;
     row.firstCues = cueCount(d.body);
     row.firstSinhala = isSinhala(d.body) && looksLikeSrt(d.body);
+    // keep the bridge's own answer for a failure — the gate annotation must
+    // carry the exact errorCode/message (mislabeled / download-failed /
+    // provider-failed …), not just the status code
+    if (d.status >= 400) row.firstError = String(d.body || d.error || '').replace(/\s+/g, ' ').slice(0, 240);
   }
   // the rest of the entries: does ANY work (the owner's 14/30-style metric)?
   for (const e of row.entries.slice(1, 5)) {
@@ -269,7 +273,7 @@ async function main() {
       if (r.firstHttp === null) { failures.push(`${r.name}: ${r.sinCount} Sinhala entries but no first download attempted`); continue; }
       if (r.firstHttp === 200 && r.firstSinhala && r.firstCues >= MIN_REAL_CUES) continue; // the gate
       if (r.firstHttp === 202) { failures.push(`${r.name}: STALLED 202 past the player's retry budget (translation deadline)`); continue; }
-      if (r.firstHttp >= 500) { failures.push(`${r.name}: DEAD first entry HTTP ${r.firstHttp}`); continue; }
+      if (r.firstHttp >= 500) { failures.push(`${r.name}: DEAD first entry HTTP ${r.firstHttp} :: ${r.firstError || '(no body)'}`); continue; }
       failures.push(`${r.name}: first entry HTTP ${r.firstHttp} not a parseable Sinhala 200 (cues=${r.firstCues} sinhala=${r.firstSinhala})`);
     }
     const verdict = failures.length === 0;
