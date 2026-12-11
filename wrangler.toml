@@ -19,8 +19,8 @@
 #     whisper-large-v3-turbo with real segment timings, or Workers AI).
 #
 # ── TRANSLATION CHAIN (automatic failover, ONE legitimate key each) ──────────
-#   TRANSLATION_CHAIN (var, optional) — default order:
-#     azure → google_v3 → gemini → workers_ai
+#   TRANSLATION_CHAIN (var, optional) — default order (v5.3.1):
+#     pa → azure → google_v3 → google_gtx (keyless, fast) → gemini → workers_ai
 #   npx wrangler secret put AZURE_TRANSLATOR_KEY     # Azure AI Translator F0: 2,000,000 chars/MONTH free (Sinhala+Tamil ✓ NMT)
 #   npx wrangler secret put AZURE_TRANSLATOR_REGION  # optional (default global), e.g. eastus
 #   npx wrangler secret put GOOGLE_V3_KEY            # Google Cloud Translation: 500,000 chars/month free
@@ -116,7 +116,7 @@ binding = "AI"
 #
 # translate-pa — Chrome's keyless translation endpoint, live-verified 2026-11-22
 # (natural SPOKEN Sinhala, 500-line batches, <i> tags preserved). UNDOCUMENTED:
-# it can be walled any day — the chain (azure → google_v3 → gemini → workers_ai)
+# it can be walled any day — the chain (pa → azure → google_v3 → google_gtx → gemini → workers_ai)
 # takes over automatically via the circuit breaker. OFF by default.
 #   [vars]
 #   ENABLE_TRANSLATE_PA = "true"          ← uncomment this line (and the [vars] header) to enable

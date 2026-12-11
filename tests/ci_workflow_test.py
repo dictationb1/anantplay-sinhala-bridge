@@ -240,3 +240,80 @@ class TestArenaVerifyWorkflow(unittest.TestCase):
         lowered = text.lower()
         for forbidden in ("cloudflare_api_token", "cf_api_token"):
             self.assertNotIn(forbidden, lowered, forbidden)
+
+    def test_21_preview_after_job_is_a_hard_gate(self):
+        """The AFTER half must exist as its own job: a local preview worker
+        (zero deploy) measured by the SAME 45-title gate, exit code included."""
+        import yaml
+        doc = yaml.safe_load(ARENA.read_text(encoding="utf-8"))
+        self.assertIn("preview-after", doc["jobs"], "preview-after job missing")
+        job = doc["jobs"]["preview-after"]
+        self.assertIn("timeout-minutes", job)
+        self.assertIn("bridge-tests", str(job.get("needs", "")))
+        text = ARENA.read_text(encoding="utf-8")
+        self.assertIn("BATCH_SET=45", text)
+        self.assertIn("GATE=1", text)
+        self.assertIn("lab/verify_live_batch30.mjs", text)
+        self.assertIn("wrangler dev --config wrangler.lab.toml", text)
+        self.assertIn("::notice title=after-titles", text)
+        self.assertIn("::notice title=after-batch-summary", text)
+        # no job may deploy: the preview boots wrangler dev and tears it down
+        self.assertNotIn("wrangler deploy", text.replace("wrangler deploy --dry-run", ""))
+
+    def test_22_disappearing_suite_is_wired_in_both_workflows(self):
+        """tests/disappearing_subs.test.js is the delivered regression suite for
+        the owner's disappearing-subtitles report: offline in run-all.js, and
+        against the REAL patched PlayerActivity in BOTH workflows (a skipped
+        §6b section in CI is a failure, not a pass)."""
+        ci = CI.read_text(encoding="utf-8")
+        arena = ARENA.read_text(encoding="utf-8")
+        for name, text in (("ci.yml", ci), ("arena-verify.yml", arena)):
+            self.assertIn("tests/disappearing_subs.test.js", text, name)
+            self.assertIn("ANANTPLAY_SRC", text, name)
+        suite = (ROOT / "tests" / "disappearing_subs.test.js").read_text(encoding="utf-8")
+        for needle in ("§6b", "SELECTION_FLAG_DEFAULT", "reloadSubtitles",
+                       "estimateTimingCorrection", "covers only", "ANANTPLAY_SRC"):
+            self.assertIn(needle, suite, needle)
+        # the suite must be picked up by the unified runner ( *.test.js glob )
+        runner = (ROOT / "tests" / "run-all.js").read_text(encoding="utf-8")
+        self.assertIn(".test.js", runner)
+
+    def test_23_id_verification_is_wired(self):
+        """The owner's 15 extra ids are checked against the app's own catalogs
+        (Cinemeta — the source Catalog.java reads) with the bridge's honesty as
+        the hard gate; nothing may be invented."""
+        arena = ARENA.read_text(encoding="utf-8")
+        self.assertIn("lab/verify_tamil_ids.mjs", arena)
+        lab = (ROOT / "lab" / "verify_tamil_ids.mjs").read_text(encoding="utf-8")
+        self.assertIn("v3-cinemeta.strem.io", lab)
+        self.assertIn("/meta/movie/", lab)
+        self.assertIn("/catalog/movie/top/search=", lab)
+        self.assertIn("ID-NOT-IN-CINEMETA", lab)
+        self.assertIn("OWNER-ACTION-ID", lab)  # a wrong owner id with an honest-empty bridge is reported, not gated
+        self.assertIn("GATE FAIL (wrong identity SERVED)", lab)
+        self.assertIn("honest", lab.lower())
+
+    def test_24_batch_supports_45_and_gate(self):
+        """The 45-title set and the GATE mode are part of the standing contract:
+        the locked 30 stay byte-identical, the owner's 15 are appended, and the
+        gate can fail a run (dead 5xx / stalled 202 / wrong episode)."""
+        titles = (ROOT / "lab" / "acceptance-titles.mjs").read_text(encoding="utf-8")
+        self.assertIn("ACCEPT_ALL45", titles)
+        self.assertIn("EXTRA_15", titles)
+        for imdb in ("tt26311801", "tt26993890", "tt21256018", "tt7522326", "tt8615690"):
+            self.assertIn(imdb, titles, imdb)
+        lab = (ROOT / "lab" / "verify_live_batch30.mjs").read_text(encoding="utf-8")
+        self.assertIn("BATCH_SET", lab)
+        self.assertIn("GATE", lab)
+        self.assertIn("STALLED 202", lab)
+        # the warm steady-state methodology (production's BEFORE ran warm) and
+        # the ONE honored Retry-After retry for a 5xx first entry
+        self.assertIn("const WARM", lab)
+        self.assertIn("WARM-UP: pre-listing", lab)
+        self.assertIn("honored Retry-After", lab)
+        # the honest-escalation handling: a vanished first entry re-lists the
+        # title and judges the honest state; the ladder is the translation
+        # deadline (real gtx runs take minutes on the runner)
+        self.assertIn("first entry vanished (404)", lab)
+        self.assertIn("GATE ? [0, 10000, 15000, 30000, 40000, 50000]", lab)  # BEFORE keeps its published ~36 s budget
+        self.assertIn("DEAD first entry", lab)

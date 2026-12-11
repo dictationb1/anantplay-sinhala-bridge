@@ -500,8 +500,8 @@ test2('Owner A end-to-end: Shawshank — first Sinhala entry downloads (validate
 });
 
 // ── Fix 8 / cache invalidation: schema + version truth ───────────────────────
-test2('Fix 8: version + schema truth (release 5.3.0 · SCHEMA_VER 53 · tokens v53)', () => {
-  check('8: PIPELINE_VERSION is 5.3.0', PIPELINE_VERSION === '5.3.0', PIPELINE_VERSION);
+test2('Fix 8: version + schema truth (release 5.3.1 · SCHEMA_VER 53 · tokens v53)', () => {
+  check('8: PIPELINE_VERSION is 5.3.1', PIPELINE_VERSION === '5.3.1', PIPELINE_VERSION);
   check('8: SCHEMA_VER is 53 (stored jobs re-validate)', SCHEMA_VER === 53, SCHEMA_VER);
   check('8: TOKEN_SCHEMA is v53 (old tokens invalidated)', TOKEN_SCHEMA === 'v53', TOKEN_SCHEMA);
   check('8: TOKEN_SCHEMA_V is 53', TOKEN_SCHEMA_V === 53, TOKEN_SCHEMA_V);

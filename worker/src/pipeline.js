@@ -57,7 +57,7 @@ import {
   applyTimingCorrection, consensusBaseChoice, tsMsOf,
 } from './timing.js';
 
-const PIPELINE_VERSION = '5.3.0';
+const PIPELINE_VERSION = '5.3.1';
 const SINHALA_RE = /[\u0D80-\u0DFF]/;
 const MIN_CUES = 8;                 // below this the file is not a real subtitle track
 const MAX_CUES = 6000;              // a 4-hour movie has ~4000 cues; refuse anything absurd
@@ -352,21 +352,21 @@ async function putJob(env, job) {
   job.updatedAt = Date.now();
   job.schemaVer = SCHEMA_VER;
   const ttl = job.status === 'error'
-    ? (job.errorCode === 'no-source' ? NO_SOURCE_TTL_S : FAIL_TTL_S)
+    ? (job.errorCode === 'no-source' || job.errorCode === 'no-translation' ? NO_SOURCE_TTL_S : FAIL_TTL_S)
     : undefined;
   await kvPut(env, 'job:' + job.id, JSON.stringify(job), ttl);
 }
 
 /** v5.1: is a stored ERROR job still authoritative, or stale (auto-heal)?
  *  · any error job without the current schemaVer is a poisoned pre-bump entry → stale;
- *  · no-source: authoritative for 15 minutes only;
+ *  · no-source / no-translation: authoritative for 15 minutes only;
  *  · download-failed / provider-failed / anything else: 60 seconds. */
 function errorJobIsStale(job, now) {
   if (!job || job.status !== 'error') return false;
   const t = now || Date.now();
   if (!job.schemaVer || Number(job.schemaVer) < SCHEMA_VER) return true;
   const age = t - (job.updatedAt || 0);
-  return age > (job.errorCode === 'no-source' ? NO_SOURCE_TTL_MS : FAIL_TTL_MS);
+  return age > (job.errorCode === 'no-source' || job.errorCode === 'no-translation' ? NO_SOURCE_TTL_MS : FAIL_TTL_MS);
 }
 
 /**
@@ -1106,6 +1106,14 @@ async function ensureSubtitleJob(env, ctx, params) {
         pivotAi: !!chosen.ai, sourceTiming: timingNote,
         gen,
       };
+  // v5.3.1 CONSECUTIVE-FAILURE CARRY-FORWARD: a re-run after a STALE error
+  // builds a clean job (status/error reset by design) — but the failCount
+  // must survive it, or every retry looks like a "first failure" and the
+  // no-translation escalation can never fire (live-proven: the preview gate
+  // re-ran all 16 titles yet every one stayed at provider-failed).
+  if (!resumed && existing && existing.status === 'error' && Number(existing.failCount) > 0) {
+    job.failCount = Number(existing.failCount);
+  }
   job.lang = lang;
   job.register = register;
   job.sourceLang = sourceLang;   // v5 pivot: en | hi | ta/si | es | fr | ko | ja
@@ -1284,7 +1292,17 @@ async function resumeTranslationJob(env, jobId) {
     // HONESTLY (provider-failed) instead of publishing a corrupted file.
     const lang = job.lang || DEFAULT_LANG;
     const langInfo = langOf(lang);
-    const isPassthrough = (t) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(String(t || ''));
+    // v5.3.1 LINE-AWARE passthrough: the providers decide PER LINE what to
+    // send (their PASSTHROUGH_RE never sends ♪ / [SFX] / (directions) lines),
+    // so a cue whose lines are ALL passthrough — e.g. "(sighs)\n[door closes]"
+    // — comes back byte-identical BY CONSTRUCTION. The old single-line regex
+    // ran against the JOINED text, missed multi-line SFX cues, flagged them as
+    // English echoes, retried them into the same answer and honestly-refused
+    // the whole job (live-proven in the v5.3.1 preview gate: provider-failed
+    // dead first entries on dialogue-heavy titles). One cue = every line
+    // passthrough, exactly matching the provider contract.
+    const isPassthrough = (t) => String(t || '').split('\n').every(
+      (ln) => /^(\s*|♪.*|\[.*\]|\(.*\))$/.test(ln));
     const badIdx = [];
     for (let i = 0; i < enCues.length; i++) {
       const src = enCues[i].lines.join('\n');
@@ -1308,7 +1326,11 @@ async function resumeTranslationJob(env, jobId) {
         return !out.trim() || (!isPassthrough(src) && out.trim() === src.trim());
       });
       if (stillBad.length) {
-        throw new Error('validator: ' + stillBad.length + ' cues came back empty or untranslated (English leakage) after a retry — refusing to publish a corrupted file');
+        // carry the first refused cue sources (evidence for the gate
+        // annotations — WHY this file can never pass, beyond the count)
+        const sample = stillBad.slice(0, 3).map((i) =>
+          JSON.stringify(String(enCues[i].lines.join(' / ')).slice(0, 60))).join(', ');
+        throw new Error('validator: ' + stillBad.length + ' cues came back empty or untranslated (English leakage) after a retry — refusing to publish a corrupted file [first bad cue: ' + sample + ']');
       }
     }
     // duplicate-loop detector: an LLM repeating ONE answer across many cues
@@ -1411,6 +1433,34 @@ async function resumeTranslationJob(env, jobId) {
     job.status = 'error';
     job.errorCode = 'provider-failed';
     job.error = String((e && e.message) || e).slice(0, 300);
+    // v5.3.1 HONEST ESCALATION (preview-gate live-proven): a translation that
+    // has now failed TWICE in a row is not a transient provider blip — this
+    // deployment's chain can never serve it (deterministic integrity
+    // refusals: gtx echoes proper nouns / invented terms the keyless chain
+    // never recovers, while a multi-provider production usually does). The
+    // second consecutive failure flips the verdict to 'no-translation': the
+    // auto entry disappears from listings for 15 min — a clean HONEST EMPTY
+    // instead of a permanent 502 first entry — then one more attempt cycle.
+    // The FIRST failure keeps the v5.1 contract exactly (listed, 60 s retry).
+    job.failCount = Number(job.failCount || 0) + 1;
+    // v5.3.1 IMMEDIATE escalation for INTEGRITY REFUSALS: the validator
+    // already re-asked the whole failover chain once inside this run — a
+    // refusal after that retry is content-DETERMINISTIC (gtx echoing proper
+    // nouns / invented terms the keyless chain never recovers), so a second
+    // full run minutes later adds nothing but a permanent 502 first entry
+    // (live-proven: the preview gate can never out-wait a multi-minute run +
+    // 60 s error TTL inside its poll budget). Transient failures (quota,
+    // deadline, download) keep the original two-strike rule below.
+    const integrityRefusal = /^validator:/.test(String(job.error || ''));
+    if (integrityRefusal || job.failCount >= 2) {
+      job.errorCode = 'no-translation';
+      if (!integrityRefusal) job.error = 'translation unavailable after ' + job.failCount + ' consecutive attempts — ' + job.error;
+      try {
+        recordEvent('job', jobId, 'escalate', 'no-translation', 0,
+          (integrityRefusal ? 'integrity refusal after the in-run failover retry' : job.failCount + ' consecutive provider failures')
+          + ' → honest no-translation verdict (auto entry hidden 15 min)');
+      } catch (err) { /* diag only */ }
+    }
     await putJob(env, job);
   } finally {
     clearInterval(heartbeat);

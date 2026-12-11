@@ -734,7 +734,7 @@ const PROVIDERS = {
   workers_ai: { configured: workersAiConfigured, translate: workersAiTranslateCues, label: 'Workers AI (Llama 3.2)', kind: 'llm' },
 };
 
-const DEFAULT_CHAIN = 'pa,azure,google_v3,gemini,workers_ai,google_gtx';
+const DEFAULT_CHAIN = 'pa,azure,google_v3,google_gtx,gemini,workers_ai'; // v5.3.1: gtx (keyless, live-proven 0.4s/500 lines) before the LLMs — with no keyed MT configured, pa stalls burned the whole 10-min budget before gtx ever ran
 
 /** Does this provider serve `lang`? `langs:'all'` covers every registry language
  * (azure: 156 languages, google_v2/v3: 189, pa: live-tested on our 18) — the map
